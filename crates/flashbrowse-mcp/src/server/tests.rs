@@ -414,13 +414,13 @@ async fn interrupted_page_calls_preserve_isolated_storage() {
     use flashbrowse_cdp::protocol::target;
     use serde_json::json;
 
-    if flashbrowse_cdp::find_chrome(None).is_err() {
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("SKIP: local HTTP listener unavailable: {error}");
+            eprintln!("SKIP (environmental): local HTTP listener unavailable: {error}");
             return;
         }
     };

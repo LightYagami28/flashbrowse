@@ -48,6 +48,7 @@ impl BrowserSession {
         ),
         CoreError,
     > {
+        let _capture_lock = self.lock_faithful_render().await?;
         let t_open = std::time::Instant::now();
         let shadow_enabled = settle_shadow_enabled();
         // Subscribe before navigating: a broadcast channel only delivers

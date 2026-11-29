@@ -213,6 +213,7 @@ impl BrowserSession {
     /// Update the active resource policy via `Network.setBlockedURLs` without
     /// restarting the browser. Only updates session state after CDP succeeds.
     pub async fn set_resource_policy(&mut self, policy: ResourcePolicy) -> Result<(), CoreError> {
+        let _capture_lock = self.lock_faithful_render().await?;
         if self.resource_policy == policy {
             return Ok(());
         }

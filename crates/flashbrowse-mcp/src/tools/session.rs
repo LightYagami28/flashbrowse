@@ -63,6 +63,49 @@ impl SessionManager {
             shutdown_session("default".to_string(), session).await;
         }
     }
+
+    /// Wait for a cancelled capture's deferred resource-policy restore before
+    /// another MCP tool can use the active session. If restoration still fails,
+    /// retire only an isolated context; a default session owns the shared
+    /// browser connection, so all contexts must be reset with it.
+    pub async fn wait_for_capture_restoration(&mut self) -> Result<(), String> {
+        let active = self.active.clone();
+        let result = match self.sessions.get(&active) {
+            Some(session) => match tokio::time::timeout(
+                std::time::Duration::from_secs(16),
+                session.wait_for_capture_restoration(),
+            )
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("waiting for capture policy restoration timed out".to_string()),
+            },
+            None => return Ok(()),
+        };
+        if let Err(error) = result {
+            let can_preserve_siblings = self
+                .sessions
+                .get(&active)
+                .is_some_and(|session| session.browser_context_id().is_some());
+            if can_preserve_siblings {
+                if let Some(session) = self.sessions.remove(&active) {
+                    if self.active == active {
+                        self.active = "default".to_string();
+                    }
+                    shutdown_session(active.clone(), session).await;
+                }
+                return Err(format!(
+                    "capture policy restoration failed in context '{active}'; that context was closed and sibling contexts were preserved: {error}"
+                ));
+            }
+            self.shutdown_all().await;
+            return Err(format!(
+                "capture policy restoration failed in the shared browser; all contexts were reset: {error}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 async fn shutdown_session(name: String, session: BrowserSession) {

@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum RecoveryScope {
     ReadOnly,
     RefreshActiveTree,
+    Capture,
     ResetSessions,
 }
 
@@ -11,6 +12,7 @@ impl RecoveryScope {
     pub(super) fn for_tool(name: &str, arguments: &Value) -> Self {
         let action = arguments.get("action").and_then(Value::as_str);
         match (name, action) {
+            ("browser_screenshot" | "browser_pdf", _) => Self::Capture,
             ("browser_contexts", Some("create" | "close")) => Self::RefreshActiveTree,
             ("browser_extract_markdown" | "browser_downloads", _)
             | ("browser_contexts" | "browser_console" | "browser_route", None | Some("list"))
@@ -28,7 +30,7 @@ impl RecoveryScope {
         if !matches!(self, Self::ResetSessions) {
             if let Ok(mut sessions) = handle.try_lock() {
                 if sessions.as_ref().is_none_or(|s| s.client().is_connected()) {
-                    if matches!(self, Self::RefreshActiveTree) {
+                    if matches!(self, Self::RefreshActiveTree | Self::Capture) {
                         if let Some(session) = sessions.as_mut() {
                             session.invalidate_tree();
                         }
@@ -41,6 +43,29 @@ impl RecoveryScope {
         retire_sessions(handle, reason);
         "browser session reset"
     }
+}
+
+/// Wait for capture restoration while the session manager remains unavailable
+/// to the next MCP request. The wait is bounded by SessionManager; a failed
+/// retry retires the affected context (or shared browser) before returning.
+async fn recover_interrupted_call(
+    scope: RecoveryScope,
+    handle: &mut tools::SessionHandle,
+    reason: &'static str,
+) -> String {
+    if matches!(scope, RecoveryScope::Capture) {
+        let mut sessions = handle.lock().await;
+        return match sessions.wait_for_capture_restoration().await {
+            Ok(()) => {
+                if let Some(session) = sessions.as_mut() {
+                    session.invalidate_tree();
+                }
+                "browser contexts preserved; capture policy restored, refresh the active tree before using action IDs".to_string()
+            }
+            Err(error) => format!("capture recovery retired affected browser state: {error}"),
+        };
+    }
+    scope.recover(handle, reason).to_string()
 }
 
 /// Recover only after the failed task has stopped accessing the manager.
@@ -75,7 +100,7 @@ where
             } else {
                 RecoveryScope::ResetSessions
             };
-            let recovery = scope.recover(handle, "tool timeout");
+            let recovery = recover_interrupted_call(scope, handle, "tool timeout").await;
             Err(McpError::Internal(format!(
                 "tools/call timed out ({recovery})"
             )))
@@ -83,18 +108,18 @@ where
         Ok(Err(join_err)) if join_err.is_panic() => {
             tracing::error!(target: "flashbrowse_mcp::server", tool = tool_name, "tools/call panicked");
             flashbrowse_core::async_runtime::discard_panic_payload(join_err.into_panic());
-            let recovery = scope.recover(handle, "tool panic");
+            let recovery = recover_interrupted_call(scope, handle, "tool panic").await;
             Err(McpError::Internal(format!("tool panicked ({recovery})")))
         }
         Ok(Err(_)) => {
-            let recovery = scope.recover(handle, "tool cancellation");
+            let recovery = recover_interrupted_call(scope, handle, "tool cancellation").await;
             Err(McpError::Internal(format!(
                 "tools/call cancelled ({recovery})"
             )))
         }
         Ok(Ok((_, true))) => {
             tracing::error!(target: "flashbrowse_mcp::server", tool = tool_name, "tools/call contained an internal panic");
-            let recovery = scope.recover(handle, "tool panic");
+            let recovery = recover_interrupted_call(scope, handle, "tool panic").await;
             Err(McpError::Internal(format!("tool panicked ({recovery})")))
         }
         Ok(Ok((res, false))) => res,
@@ -137,5 +162,27 @@ pub(super) async fn cleanup_sessions(handle: &tools::SessionHandle, reason: &'st
                 "browser session cleanup exceeded 10 seconds and was aborted"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecoveryScope;
+    use serde_json::json;
+
+    #[test]
+    fn capture_tools_use_the_cleanup_barrier_recovery_scope() {
+        assert!(matches!(
+            RecoveryScope::for_tool("browser_screenshot", &json!({})),
+            RecoveryScope::Capture
+        ));
+        assert!(matches!(
+            RecoveryScope::for_tool("browser_pdf", &json!({})),
+            RecoveryScope::Capture
+        ));
+        assert!(matches!(
+            RecoveryScope::for_tool("browser_act", &json!({})),
+            RecoveryScope::RefreshActiveTree
+        ));
     }
 }
