@@ -11,27 +11,49 @@
 - [ ] One clean-VM smoke: `curl -fsSL .../install.sh | sh` → `flashbrowse setup` → `flashbrowse open https://example.com` → `flashbrowse mcp` ping
 - [ ] `flashbrowse doctor` passes on the clean VM
 
-## Tag + publish (GitHub Actions)
-- [ ] `git tag vX.Y.Z && git push origin main --tags` ← `release.yml` builds 5 targets and publishes
+## Push, verify, then tag
+- [ ] Push the release commit to `main` and wait for the branch CI platform test and release-build matrix jobs to pass. The five-target `release.yml` workflow runs only after a version tag is pushed.
+- [ ] Confirm `vX.Y.Z` matches `workspace.package.version` and the `CHANGELOG.md` heading.
+- [ ] Record the verified `main` commit SHA. Create the tag at that SHA (`git tag vX.Y.Z <verified-sha>`) and check that `git rev-parse 'vX.Y.Z^{commit}'` returns the same SHA.
+- [ ] Maintainer reviews the platform results and confirms the release tag.
+- [ ] `git push origin vX.Y.Z` starts `release.yml`; confirm all five artifact builds pass and the release is published.
 
 ## CI browser provisioning
-`ci.yml` provisions the managed Chrome-for-Testing itself so the browser
-tests run on **every** OS instead of skipping where Chrome is missing:
+`ci.yml` selects Chrome differently on Ubuntu and the other hosted platforms:
 
-1. Resolve the exact Chrome-for-Testing stable version from Google's
-   `last-known-good-versions.json` metadata.
-2. Restore `~/.cache/flashbrowse/chrome` from `actions/cache` keyed by
-   `chrome-<os>-<version>`.
-3. Run `flashbrowse setup` - it is idempotent, so on a cache hit it prints
-   "already installed" and exits in milliseconds.
-4. Save the cache on a miss.
+- On Ubuntu, resolve `google-chrome-stable` or `google-chrome` with
+  `command -v`, fail if neither is installed, and set `CHROME_PATH` for the
+  build and soak jobs. GitHub's Ubuntu image lists Google Chrome as installed
+  software. The workflow uses its packaged browser rather than downloading
+  CFT for Linux.
+- On macOS and Windows, resolve the exact Chrome-for-Testing stable version
+  from Google's `last-known-good-versions.json` metadata, restore the
+  platform's managed browser directory from `actions/cache` keyed by
+  `chrome-<os>-<version>` (`~/.cache/flashbrowse/chrome` on macOS and
+  `~/AppData/Local/flashbrowse/chrome` on Windows), run `flashbrowse setup`,
+  and save the cache on a miss. `FLASHBROWSE_PREFER_MANAGED` is enabled only
+  on these platforms.
 
-There is deliberately **no prefix fallback** on the cache key: serving an
-older Chrome would silently change what the tests exercise. A new Chrome
-release invalidates the key and the browser is fetched once more.
+The Ubuntu build job runs one blocking `flashbrowse doctor --json` launch and
+uploads its JSON report even when doctor fails. The Ubuntu soak job runs the
+same blocking preflight before starting its fixture server, then uploads its
+doctor report on success or failure. A failed preflight prevents the soak from
+starting.
 
-The cache holds ~120 MB per OS. GitHub's cache quota is 10 GB per repo, so
-the browser is downloaded roughly once per Chrome release, not once per CI
+The CFT cache has no prefix fallback: an older cached browser would change
+what the tests exercise. A new stable release invalidates the key.
+
+Chromium documents that Ubuntu AppArmor user namespace restrictions can affect
+downloaded developer builds, while the packaged Chrome stable path is
+allowlisted. The prior CI logs did not retain enough browser stderr to establish
+that as the exact cause of the failed CFT launches. See the [Chromium AppArmor
+notes](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md),
+the [GitHub Ubuntu image manifest](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md),
+and the [runner's Chrome installation script](https://raw.githubusercontent.com/actions/runner-images/main/images/ubuntu/scripts/build/install-google-chrome.sh).
+
+The managed archive is a ~100-126 MB download on supported platforms and
+expands to ~205-284 MB on disk. GitHub's cache quota is 10 GB per repository,
+so the browser is downloaded roughly once per Chrome release, not once per CI
 run.
 
 ## Observability at release time

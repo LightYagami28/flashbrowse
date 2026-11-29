@@ -8,7 +8,7 @@ provided by its MCP server. For repository structure, see
 ## Commands
 
 ```text
-flashbrowse setup                    # download managed Chrome-for-Testing (~120 MB, once)
+flashbrowse setup                    # download managed Chrome-for-Testing (~100-126 MB by platform)
 flashbrowse open <url>               # compressed action tree (ephemeral browser)
 flashbrowse open <url> --session-id s1   # ...and keep the browser alive
 flashbrowse act <id> --session-id s1 --action click --value ...
@@ -126,13 +126,52 @@ Precedence: `--resource-policy` > `--full-render` / `--text-only` >
 `FLASHBROWSE_RESOURCE_POLICY` > `agent-default`. Conflicting flags fail
 loudly rather than silently picking one.
 
-## Screenshots
+## Screenshots and PDF export
 
 **One MCP for hands and eyes:** after `browser_open` / `browser_act`, call
 `browser_screenshot` on the same session (do not start Playwright or a second
-browser MCP). In agent-default mode, screenshots temporarily allow fonts and
-images to load (and re-request the images the network layer blocked, so the
-capture shows real pixels); the action tree token count is unchanged.
+browser MCP). In `agent-default` and `text-only` modes, screenshots and PDF
+exports temporarily allow blocked images and fonts, then attempt to re-request
+blocked page images and pending CSS webfonts. Chrome does not retry a request
+that the network layer already blocked. Recovery is best-effort and can miss
+unavailable images, pages with more than 200 blocked images, or fonts that
+cannot be identified in a stylesheet. Coverage includes a cross-origin
+stylesheet with a signed font URL; that case does not imply every page or font
+format will recover. The capture waits up to `timeout_ms` for network, image,
+and font readiness, then proceeds best-effort if the deadline expires. Under
+`full-render`, tracker URLs remain blocked and font/image blocks are not
+lifted; lazy-content preparation can still run before the readiness wait.
+
+`browser_pdf` prints with **print media**, so `@media print` rules apply. Its
+output is confined under `--file-root/pdfs/<name>.pdf`. Paper size and margins
+are in inches and default to US Letter (8.5 x 11) with 1 cm margins:
+
+```jsonc
+{
+  "name": "receipt",
+  "paper_width": 4.0,      // fallback unless a CSS @page size is preferred
+  "paper_height": 6.0,
+  "margin_top": 0.1, "margin_right": 0.1, "margin_bottom": 0.1, "margin_left": 0.1,
+  "prefer_css_page_size": false,
+  "prepare_lazy_content": true,
+  "timeout_ms": 8000        // readiness poll budget, clamped to 500-60000 ms
+}
+```
+
+Set `prefer_css_page_size: true` to prefer a size declared by the page's `@page`
+rule. If no CSS page size is declared, the explicit paper dimensions remain the
+fallback. The readiness polling phase is bounded by `timeout_ms` after resource
+and lazy-content preparation; those preparation steps can add time before the
+polling budget begins. If the deadline expires while a font, image, or network
+request is still pending, capture continues with the page's current rendering.
+
+For MCP calls, the 120-second `tools/call` deadline covers tool execution. If a
+screenshot or PDF task is aborted at that deadline, the recovery path waits up
+to 16 seconds for the temporarily changed resource policy to be restored. If
+restoration fails, flashbrowse closes the affected isolated context or resets
+the shared browser, and that cleanup can add more time before the error reply.
+A tool error can therefore arrive after 120 seconds. The `timeout_ms` option
+does not bound this overall MCP response time.
 
 ## Observability
 
@@ -182,6 +221,11 @@ Pre-flight diagnostics for agents and CI: Chromium presence and version,
 managed-Chrome install, cache-dir writability, free temp space, available
 memory, stored sessions, and orphaned browser processes. Exits `1` if a
 blocking check fails.
+
+The Chromium check launches and shuts down a real browser session, then runs the
+browser's `--version` probe and requires both steps to succeed. This catches a
+browser binary that prints a version but cannot start because a shared library
+is missing.
 
 ```text
 flashbrowse doctor

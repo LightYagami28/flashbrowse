@@ -75,15 +75,17 @@ creep, and leaked browsers.
 
 ```sh
 cargo build --release
-node scripts/soak.mjs --minutes 120 \
+node scripts/soak.mjs --minutes 30 \
   --url http://localhost:8099/ --url https://example.com \
   --interval 300 --out soak-report.json
 ```
 
-The run is **strictly sequential** (one tool call at a time) so it measures
-flashbrowse, not the machine. The report contains throughput, per-tool
-latency percentiles, first-tenth vs last-tenth drift, RSS of the flashbrowse
-process and of the browser, the orphan-browser count, and the error list.
+The 30-minute run is the local release soak. Keep the machine idle for a
+representative latency comparison. It is **strictly sequential** (one tool call
+at a time) so it measures flashbrowse, not machine contention. The report
+contains throughput, per-tool latency percentiles, first-tenth vs last-tenth
+drift, RSS of the flashbrowse process and of the browser, the orphan-browser
+count, and the error list.
 CI runs a 5-minute version of the same harness on every push.
 
 Observed 90-minute mixed soak (`5,401 s`, 7 local + public URLs):
@@ -106,6 +108,55 @@ Observed v1.4.0 transport and action improvements (sequential 15-iteration relea
 - **v1.5.0 development 45-minute mixed-page soak** ([report](../eval/results/soak-v1.5.0-panic-hardening-heavy.json)): 7,522 calls across a local fixture and `example.com`, **0 errors**, `p50 = 40 ms`, `p95 = 1,358 ms`, `max = 2,267 ms`, `drift_ratio = 1.077`, leak gate passed (ratio `0.991`), and **0** Chrome processes remained at exit.
 - **Initial v1.5.0 build, 5-minute all-tool smoke** ([report](../eval/results/soak-v1.5.0-final-smoke.json)): 923 calls, **0 errors**, `p50 = 32 ms`, `p95 = 1,345 ms`, `max = 1,715 ms`, `drift_ratio = 0.97`, flashbrowse RSS growth `+148 kB`, and **0** Chrome processes at exit.
 
+Historical v1.6.0 render-fidelity measurements (run notes identify Chrome 147,
+a local fixture and `example.com`). The reports named `final` are records
+associated with the published v1.6.0 build that was later withdrawn;
+`pre-fontfix` names earlier measurements from before font recovery. The soak
+reports do not include a source revision, binary checksum, host identity, or
+browser version, so those names cannot independently prove which exact
+executable produced each result. These are historical observations, not release
+evidence for the corrected source.
+
+- **Withdrawn-build 60-minute soak** ([report](../eval/results/soak-v1.6.0-final-60min.json)): 10,131 calls (`2,854` iterations, `2.813 calls/s`), **0 errors** (`0.00%`), `p50 = 42 ms`, `p95 = 1,362 ms`, `max = 2,279 ms`, `drift_ratio = 1.049` (first-tenth `41 ms` -> last-tenth `43 ms`), leak gate passed (steady-state `15,096 kB` -> `15,164 kB`, ratio `1.005`, trend `+108 kB/h`, `r2 = 0.047` over an `885 s` window, projected `15,272 kB` against a `22,644 kB` limit), and **0** Chrome processes at exit. Post-warmup RSS stayed inside a `912 kB` band (`14,948` to `15,860 kB`); total growth (`+68 kB`) is an order of magnitude inside that jitter, so the fit is noise rather than accumulation.
+- **Withdrawn-build 10-minute soak** ([report](../eval/results/soak-v1.6.0-final-10min.json)): 1,753 calls (`494` iterations, `2.914 calls/s`), **0 errors** (`0.00%`), `p50 = 39 ms`, `p95 = 1,351 ms`, `max = 1,418 ms`, `drift_ratio = 0.975`, leak gate passed (steady-state `15,400 kB` -> `15,508 kB`, ratio `1.007`, trend `+1,165 kB/h`). The trend estimate is unreliable at this duration: the fit window is only `135 s`, so it can capture run-to-run RSS noise. The ratio gate is the meaningful signal here.
+- **Earlier build, 30-minute soak** ([report](../eval/results/soak-v1.6.0-pre-fontfix-30min.json)): 5,197 calls (`1,464` iterations, `2.885 calls/s`), **0 errors** (`0.00%`), `p50 = 39 ms`, `p95 = 1,352 ms`, `max = 1,450 ms`, `drift_ratio = 0.951` (first-tenth `41 ms` -> last-tenth `39 ms`), leak gate passed (steady-state `15,460 kB` -> `15,200 kB`, ratio `0.983`, trend `-455 kB/h`), and **0** Chrome processes at exit.
+- **Earlier build, 5-minute smoke** ([report](../eval/results/soak-v1.6.0-pre-fontfix-smoke.json)): 866 calls (`244` iterations), **0 errors** (`0.00%`), `p50 = 39 ms`, `p95 = 1,351 ms`, `max = 1,430 ms`, `drift_ratio = 1.000`, leak gate passed, and **0** Chrome processes at exit.
+- **Earlier build, 60-minute soak** ([report](../eval/results/soak-v1.6.0-pre-fontfix-60min.json)): 10,500 calls (`2,958` iterations, `2.916 calls/s`), **0 errors** (`0.00%`), `p50 = 39 ms`, `p95 = 1,351 ms`, `max = 1,438 ms`, `drift_ratio = 1.000`, leak gate passed (steady-state `15,384 kB` -> `15,428 kB`, ratio `1.003`, trend `+131 kB/h`, `r2 = 0.104`), and **0** Chrome processes at exit.
+
+Why the historical soak trend is quoted from the 60-minute runs: the 10-minute
+report fits its slope over a `135 s` window, while the 60-minute report uses an
+`885 s` window. The longer window is the more useful estimate; the two 60-minute
+reports have different observed source snapshots by filename and agree within
+`23 kB/h`, below the `1.5x` projection threshold. The report data do not prove
+their executable identities.
+- **Warm open, matched pages** ([report](../eval/results/settle-v1.6.0.json)): 15 fixtures x 30 opens (`450` opens, `379 s`), **0 errors**, overall `p50 = 487 ms`, **no unstable pages**, and `distinct_hashes = 1` on every page (byte-identical trees across all 30 opens). Its source-tree hash differs from the current checkout, so it is historical evidence only.
+- **Fidelity, local fixture and `example.com`** ([report](../eval/results/fidelity-v1.6.0.json)): **0** missing visible text on both pages, tree reduction `93.2%` (75.3 KB -> 5.1 KB, 35 static-text nodes) and `90.4%` (11.5 KB -> 1.1 KB).
+
+Run notes for the soaks, warm-open run, and fidelity check describe a desktop
+session with background services active, unlike the earlier sequential
+benchmark. They describe load as quiet at the start, but the machine was not
+dedicated. The JSON reports do not preserve host or load metadata, so treat
+their latency numbers as indicative rather than matched to the idle-machine
+baseline.
+
+### Corrected-source local verification
+
+The strict workspace test run on 2026-11-29 passed with `256` tests, `0`
+failures, and `1` intentionally ignored CDP documentation example. It used
+managed Chrome on Linux, with no environment skip lines. Formatting and Clippy
+also passed on the corrected source. Native macOS and Windows CI were not run;
+this local result does not establish those platform results.
+
+The corrected-source Linux reliability soak ([report](../eval/results/soak-v1.6.0-corrected-30min.json)) ran for `1,810 s` and completed `200` iterations with `5,249` calls, **0 errors**, `p50 = 35 ms`, `p95 = 1,387 ms`, `max = 5,337 ms`, and `drift_ratio = 0.971`. The flashbrowse steady-state RSS check passed at `9,952` to `9,944 kB`. The run took place on a loaded desktop, so its latency is not an idle-machine benchmark. Run notes identify Manjaro `7.3.4-3-MANJARO`, an i7-7700K with 8 CPUs and 31 GiB RAM, and Chrome for Testing `158.0.8127.36`; load varied and was often high. The executable SHA-256 was `fdef5c986c9ed4722eecd86b84b85d5cd2166f253dc4fb7f1a2222be711443f2`.
+
+It used the `v15` suite, which serves an internal localhost fixture and ignores
+the report's default URL list; the report `urls` field records those defaults,
+not the pages used. The suite calls all 18 browser tools and requests a PDF
+every 20 iterations, but does not validate the PDF bytes. The report's
+`chrome_processes_end = 1` value matched launcher shell arguments; an
+independent process scan and post-soak `flashbrowse doctor` both found zero
+browser processes.
+
 ### What is blocked, and why
 
 Measured byte shares of a real page load (Chrome `Network.loadingFinished`):
@@ -118,7 +169,7 @@ Measured byte shares of a real page load (Chrome `Network.loadingFinished`):
 | trackers | ~5% | **yes** | noise + latency |
 | CSS | **1-3%** (18% on HN) | **no** | see below |
 
-**`full-render` policy:** only trackers stay blocked; images and fonts load
+**`full-render` policy:** tracker URLs stay blocked; images and fonts load
 for faithful screenshots while the compressed AX tree stays the same size as
 agent-default.
 

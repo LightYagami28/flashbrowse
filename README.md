@@ -14,8 +14,9 @@ written in Rust.
   preserving visible content and document order.
 - Provides a native MCP stdio server for Claude Code, Cursor, Codex, and other
   MCP clients.
-- Runs without Python, Node, or JVM dependencies. Chrome is installed once by
-  `flashbrowse setup` or can be provided by the user.
+- Runs without Python, Node, or JVM dependencies. Chrome is a separate system
+  dependency: `flashbrowse setup` downloads a managed Chrome for Testing build,
+  or point flashbrowse at a Chrome you already have.
 
 Stealth helps with basic bot checks, but does not hide canvas, audio, or TLS
 fingerprints. `select` matches an option's text or value. Markdown extraction
@@ -23,7 +24,7 @@ is lightweight and does not replace a full article parser.
 
 Firefox support is not production-ready. The `flashbrowse-bidi` crate contains
 Firefox discovery and launch groundwork; active browser sessions still use
-Chrome. See the [roadmap](https://github.com/nhrbuilds/flashbrowse/blob/main/README.md#roadmap-for-160)
+Chrome. See the [roadmap](https://github.com/nhrbuilds/flashbrowse/blob/main/README.md#roadmap-for-170)
 and [architecture guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/architecture.md).
 
 ## Install
@@ -41,13 +42,17 @@ irm https://raw.githubusercontent.com/nhrbuilds/flashbrowse/main/install.ps1 | i
 ```
 
 If Chrome is already installed, `flashbrowse setup` is optional. Otherwise,
-install managed Chrome once, then open a page or start the MCP server:
+download managed Chrome once, then open a page or start the MCP server:
 
 ```sh
 flashbrowse setup
 flashbrowse open https://example.com
 flashbrowse mcp
 ```
+
+On Linux, `flashbrowse setup` downloads a browser binary but installs no system
+packages. Chrome needs its own shared libraries, and the section below lists
+them. macOS and Windows need nothing extra for the browser.
 
 Or install from this repository with Cargo:
 
@@ -59,6 +64,102 @@ flashbrowse is not published on crates.io, npm, or Homebrew.
 
 See the [usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
 for CLI commands, browser profiles, contexts, files, dialogs, and MCP setup.
+
+## Requirements and platform support
+
+These are runtime requirements for the prebuilt `flashbrowse` binaries, not the
+development setup for this repository.
+
+- **Native release targets:** Linux x86_64 and aarch64 with glibc 2.39 or newer,
+  macOS x86_64 and arm64, and Windows x86_64. The glibc requirement applies only
+  to Linux.
+- **Browser:** Chrome or Chromium, or the managed Chrome for Testing build from
+  `flashbrowse setup`. The benchmarks and soaks in this repository were recorded
+  against Chrome 147. Firefox is not production-ready: the `flashbrowse-bidi`
+  crate holds discovery and launch groundwork only, so active sessions run on
+  Chrome.
+
+The Linux binaries are dynamically linked to glibc. They are not fully static
+binaries.
+
+## Native runtime packages
+
+Two separate things need system libraries, and neither installs the other.
+
+`flashbrowse` itself is small: it links glibc, `libgcc_s`, and `libm`. Chrome is a
+much larger dependency that links its own set. `flashbrowse setup` downloads a
+browser binary and unpacks it; it does not install packages, and installing
+Chrome does not install `flashbrowse`'s libraries. On a minimal Linux image you
+need both lists.
+
+`flashbrowse doctor` honors `--chrome-path`/`CHROME_PATH`, launches a browser
+session, and checks its version. This catches binaries that print a version but
+cannot start a session. If `flashbrowse open` still fails with
+`Chromium exited before publishing DevTools WebSocket URL`, check the libraries
+directly:
+
+```sh
+ldd ~/.cache/flashbrowse/chrome/chrome-headless-shell | grep 'not found'
+```
+
+**Arch Linux, x64 or arm64:**
+
+```sh
+sudo pacman -Syu --needed --noconfirm glibc libgcc alsa-lib at-spi2-core dbus glib2 libdrm \
+  expat libffi mesa nspr nss pcre2 systemd-libs util-linux-libs libx11 libxau \
+  libxcb libxcomposite libxdamage libxdmcp libxext libxfixes libxi libxkbcommon \
+  libxrandr libxrender zlib fontconfig ttf-liberation
+```
+
+For text layout in screenshots and PDFs, install `fontconfig` and at least one
+general-purpose font package. In a local 300x60 heading fixture, the PNG was
+1424 bytes without a system font and 1623 bytes with one; other pages and fonts
+will differ. For example, Arch users can install `noto-fonts`.
+
+**Ubuntu or Debian, x64 or arm64:**
+
+```sh
+sudo apt-get update
+sudo apt-get install -y libglib2.0-0t64 libnss3 libnspr4 libatk1.0-0t64 \
+  libatk-bridge2.0-0t64 libatspi2.0-0t64 libdbus-1-3 libexpat1 libgbm1 libx11-6 \
+  libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 \
+  libxrandr2 libasound2t64 libudev1 libdrm2 libxrender1 libxau6 libxdmcp6 libxi6 \
+  libpcre2-8-0 libffi8 libgcc-s1 zlib1g libmount1 libsystemd0 libblkid1 \
+  fontconfig fonts-liberation
+getconf GNU_LIBC_VERSION
+```
+
+The reported glibc version must be 2.39 or newer. The install command does not
+make an older distribution meet that minimum; install glibc 2.39 or newer and the
+package providing `libgcc_s.so.1`. Linux musl is not supported by the prebuilt
+GNU executables.
+
+The `*t64` names are the 64-bit `time_t` transition on Ubuntu 24.04 and Debian 13.
+On Ubuntu 22.04 and Debian 12, drop the `t64` suffix: `libglib2.0-0`,
+`libatk1.0-0`, `libatk-bridge2.0-0`, `libatspi2.0-0`, `libasound2`.
+
+The Debian package names above are not valid input for Fedora or openSUSE.
+Use the package names and commands for the RPM distribution (`dnf` or
+`zypper`), then run `flashbrowse doctor` to verify Chrome can start.
+`flashbrowse setup` does not install system packages or manage a distro
+dependency manifest.
+
+**macOS:** The executable and the browser use only macOS system libraries
+(`/usr/lib`, `/System/Library/Frameworks`, and the browser's own bundled
+`libvk_swiftshader`/`libvulkan`/`libEGL`/`libGLESv2`). No extra system package is
+required, with no Homebrew or MacPorts dependency.
+
+**Windows x64:** `flashbrowse.exe` uses the Microsoft Visual C++ runtime, so the
+x64 redistributable is required. Install it if it is missing:
+
+```powershell
+winget install --id Microsoft.VCRedist.2015+.x64 --exact
+```
+
+See Microsoft's [latest supported Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) for the official download and details.
+
+On Linux musl, Windows arm64, or another unsupported target, install a compatible
+`flashbrowse` executable separately, or build from source ([below](#build-from-source)).
 
 ## Build from source
 
@@ -83,18 +184,31 @@ measurement, so it does not claim a measured release-to-release size reduction.
 See [release notes](https://github.com/nhrbuilds/flashbrowse/blob/main/CHANGELOG.md)
 and [release checks](https://github.com/nhrbuilds/flashbrowse/blob/main/RELEASE.md).
 
-## What changed in v1.5.0
+## What changed in v1.6.0
 
-- MCP tool panics and tool deadlines produce tool errors. The server attempts
-  bounded cleanup and retains usable browser contexts where it can. The CLI
-  reports an unexpected unwind and exits with a failure status.
-- Opening a page waits for a stable, non-empty accessibility tree. A settle
-  timeout returns an error and invalidates stale action IDs instead of
-  returning a partial snapshot.
-- Browser contexts keep cookies and storage isolated. If the active tab closes,
-  flashbrowse can attach to another page in that same context or create a blank
-  page there.
-- Release builds use a size-oriented profile while keeping panic unwinding.
+- PDF export uses the same faithful-render preparation as
+  `browser_screenshot`. It attempts to re-request images and CSS webfonts
+  blocked during page load, then waits up to `timeout_ms` for network, image,
+  and font readiness before printing. Integration coverage includes a
+  cross-origin stylesheet with a signed font URL. Recovery is best-effort for
+  each page; unsupported font-loading patterns or unavailable resources can
+  still leave fallback fonts or missing images. Previously an `agent-default`
+  export embedded no images and never waited for webfonts.
+- `browser_pdf` gains paper size and margins (`paper_width`, `paper_height`,
+  `margin_*`, in inches) and `prefer_css_page_size`, defaulting to US Letter
+  with 1 cm margins. Only readiness polling is bounded by `timeout_ms`, after
+  resource and lazy-content preparation; preparation time is additional. If
+  the polling deadline expires, capture proceeds on a best-effort basis. MCP's
+  120-second `tools/call` deadline covers execution; after a timed-out capture
+  is aborted, recovery waits up to 16 seconds for policy restoration, and
+  context cleanup can add more time before an error reply.
+- PDF preparation handles documents without an HTML body and restores the
+  page's original scroll position.
+- Screenshots also wait for font readiness; they previously checked network and
+  images only.
+- Version 1.5.1 fixed network request/response ordering so HTTP failures stay
+  visible in `browser_network` during request bursts, and reorganized the
+  source tree into smaller modules with dedicated guides.
 
 The [usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
 describes the supported browser and MCP features. The [benchmark report](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/benchmarks.md) separates historical
@@ -116,23 +230,19 @@ single large session or tool file:
 See the [architecture guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/architecture.md)
 for module responsibilities and change entry points.
 
-## Roadmap for 1.6.0
+## Roadmap for 1.7.0
 
-This is a working plan for contributors, not a release promise.
+Working plan, not a release promise.
 
 ### Maintainer focus
 
-- **Faithful output.** Fix PDF export so it renders the page instead of a
-  degraded one: lift the blocked fonts and images during export, wait for fonts
-  (`document.fonts`) and images to be ready, and expose paper size, margins, and
-  `prefer_css_page_size`. Apply the same font-readiness wait to screenshots,
-  which today checks network and images but not fonts.
-- **Shared render preparation.** One `prepare_for_faithful_render` path used by
-  both `browser_screenshot` and `browser_pdf`, with a bounded timeout so a slow
-  page cannot pin the serial MCP server.
-- **Land the module split.** The `session/`, `transport/`, `tools/`, `server/`,
-  `compressor/`, `launcher/`, and `observability_session/` modules are in
-  progress. Finish, test, and merge them before this release.
+- **Firefox through BiDi:** continue from discovery and launch groundwork
+  toward browser sessions and accessibility-tree support. Chrome remains the
+  production backend until tree and action behavior has passing coverage.
+- **Candidates to pull forward (higher user value than Firefox):** set-of-marks
+  screenshots (`browser_screenshot --marks`) so vision models can act, and
+  `select` support for framework comboboxes that are not native `<select>`.
+  These close documented limitations and are smaller than the BiDi driver.
 - **Recovery and performance gates:** extend fault-injection and context
   cleanup coverage. Keep sequential p95 comparisons reproducible before
   changing shared session or transport behavior.
@@ -153,23 +263,12 @@ Please open an issue before making broad changes in those areas. See
 [contribution requirements](https://github.com/nhrbuilds/flashbrowse/blob/main/CONTRIBUTING.md)
 for test and report expectations.
 
-## Roadmap for 1.7.0
-
-Working plan, not a release promise.
-
-- **Firefox through BiDi:** continue from discovery and launch groundwork
-  toward browser sessions and accessibility-tree support. Chrome remains the
-  production backend until tree and action behavior has passing coverage.
-- **Candidates to pull forward (higher user value than Firefox):** set-of-marks
-  screenshots (`browser_screenshot --marks`) so vision models can act, and
-  `select` support for framework comboboxes that are not native `<select>`.
-  These close documented limitations and are smaller than the BiDi driver.
-
 ## Benchmark summary
 
-The repository records historical sequential comparisons and development soak
-results. The measurements use different runs and are not a matched v1.4.0 to
-v1.5.0 comparison. Do not interpret them as proof that every workload improved.
+The repository records historical sequential comparisons, earlier development
+soaks, and corrected-source reliability evidence. The runs use different
+conditions and are not a matched comparison between every pair of releases. Do
+not interpret them as proof that every workload improved.
 
 | Measurement | Recorded result |
 |---|---:|
@@ -178,6 +277,55 @@ v1.5.0 comparison. Do not interpret them as proof that every workload improved.
 | v1.4.0 warm open p95 change | 522.8 ms to 435.2 ms, -16.8% |
 | v1.4.0 warm action p95 change | 445.2 ms to 63.3 ms, -85.8% |
 | v1.5.0 development 45-minute soak | 7,522 calls, 0 errors, leak gate passed |
+| Withdrawn v1.6.0 build, 60-minute soak | 10,131 calls, 0 errors, drift 1.049x, leak gate passed |
+| Withdrawn v1.6.0 build, 10-minute soak | 1,753 calls, 0 errors, drift 0.975x, leak gate passed |
+| v1.6.0 earlier build, 5-minute smoke | 866 calls, 0 errors, drift 1.000x, leak gate passed |
+| v1.6.0 earlier build, 30-minute soak | 5,197 calls, 0 errors, drift 0.951x, leak gate passed |
+| Corrected v1.6.0 local 30-minute soak on Linux ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-corrected-30min.json)) | 5,249 calls, 0 errors, drift 0.971x, flashbrowse RSS 9,952 to 9,944 kB |
+| v1.6.0 warm open, 15 pages x 30 opens | p50 487 ms, 0 errors, no unstable pages |
+| v1.6.0 fidelity, fixture and `example.com` | 0 missing text, 93.2% / 90.4% tree reduction |
+
+Except for the corrected-source run described below, these are historical
+observations associated with v1.6.0 builds. The soak reports named `final` are
+associated with the published build that was later withdrawn; the `pre-fontfix`
+reports describe earlier measurements. The soak JSON does not record source
+revisions or binary checksums, so filenames cannot prove the exact executable
+behind each result. None of those historical runs measures the corrected
+source. The run notes identify sequential soaks against a local fixture and
+`example.com` on Chrome 147, with `0` browser processes left at exit. The JSON
+reports do not include host or browser-version metadata. The 60-minute run did
+`10,131` calls at `2.813 calls/s`; first-tenth `p50` was `41 ms` and last-tenth
+`p50` was `43 ms`. It held steady-state flashbrowse RSS at `1.005x` of baseline
+(`+68 kB`) with a trend of `+108 kB/h` at `r2 0.047` over an `885 s` window,
+well inside the `22,644 kB` failure threshold. Reports:
+[withdrawn-build 60-minute soak](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-final-60min.json),
+[withdrawn-build 10-minute soak](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-final-10min.json),
+[earlier build 30-minute soak](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-pre-fontfix-30min.json),
+[earlier build 5-minute smoke](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-pre-fontfix-smoke.json),
+[warm open](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/settle-v1.6.0.json),
+and
+[fidelity](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/fidelity-v1.6.0.json).
+The warm-open run did 450 sequential opens over the 15 fixtures with 0 errors and
+a byte-identical tree hash on every page.
+
+The corrected-source local 30-minute soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-corrected-30min.json))
+ran for 1,810 seconds and completed 200 iterations with 5,249 calls, 0 errors,
+p50 35 ms, p95 1,387 ms, max 5,337 ms, and drift 0.971x. The flashbrowse
+steady-state RSS check passed at 9,952 to 9,944 kB. This is Linux reliability
+evidence from a loaded desktop, not an idle-machine benchmark. The `v15` suite
+uses its internally hosted fixture and does not exercise the report's default
+URL list; the report `urls` field records those defaults, not the pages used.
+The report's `chrome_processes_end=1` value matched launcher shell arguments;
+an independent process scan and post-soak `flashbrowse doctor` both found zero
+browser processes. See the benchmark report for suite coverage and environment
+details.
+
+Corrected-source local verification on 2026-11-29 passed 256 workspace tests,
+with 0 failures and 1 intentionally ignored CDP documentation example. The
+strict run used managed Chrome on Linux and had no environment skip lines.
+Formatting and Clippy also passed. This local test result does not establish
+native macOS and Windows CI results; the corrected-source soak is recorded
+separately above.
 
 Details, methods, limitations, and soak records are in the
 [benchmark report](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/benchmarks.md).
