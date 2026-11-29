@@ -431,7 +431,7 @@ async fn run_cli() -> anyhow::Result<()> {
             }
             Commands::Setup { force } => commands::setup::run(force).await,
             Commands::Doctor { json } => {
-                let ok = commands::doctor::run(json).await?;
+                let ok = commands::doctor::run(json, cli.chrome_path).await?;
                 if !ok {
                     std::process::exit(1);
                 }

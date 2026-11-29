@@ -1,8 +1,13 @@
 //! `flashbrowse setup` - download Chrome-for-Testing headless shell.
 //!
-//! Installs to `~/.cache/flashbrowse/chrome/` (Linux/macOS) or
-//! `%LOCALAPPDATA%\flashbrowse\chrome\` (Windows). No manual Chrome
-//! install needed afterwards - `find_chrome()` falls back to this dir.
+//! Unpacks to `~/.cache/flashbrowse/chrome/` (Linux/macOS) or
+//! `%LOCALAPPDATA%\flashbrowse\chrome\` (Windows), and `find_chrome()` then
+//! falls back to this directory, so no separate Chrome install is needed.
+//!
+//! This downloads a browser binary; it installs no system packages and does
+//! not manage the browser's shared libraries. On a minimal Linux image the
+//! browser's system library set has to be present first; see the Linux package
+//! guidance in the README and your distribution's package documentation.
 //!
 //! Pin the CFT version with env `FLASHBROWSE_CHROME_VERSION` (e.g. `131.0.6778.85`).
 

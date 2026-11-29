@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use flashbrowse_core::{BrowserSession, SessionConfig};
 use serde_json::json;
 
 use super::session_file::{flashbrowse_cache_dir, sessions_dir};
@@ -19,35 +20,77 @@ struct Check {
     level: &'static str,
 }
 
-/// Run all diagnostics and print them. Returns `true` when nothing failed.
-pub async fn run(json_output: bool) -> anyhow::Result<bool> {
-    let mut checks: Vec<Check> = Vec::new();
+/// Verify the selected browser can open a real flashbrowse session.
+async fn chromium_check(chrome_override: Option<&PathBuf>) -> Check {
+    let path = match flashbrowse_cdp::find_chrome(chrome_override) {
+        Ok(path) => path,
+        Err(error) => {
+            return Check {
+                name: "chromium",
+                ok: false,
+                level: "fail",
+                detail: format!("not found: {error}. Run 'flashbrowse setup'."),
+            };
+        }
+    };
 
-    // --- browser ---------------------------------------------------------
-    let chrome = flashbrowse_cdp::find_chrome(None);
-    match &chrome {
-        Ok(path) => {
-            let version = std::process::Command::new(path)
-                .arg("--version")
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            checks.push(Check {
+    let session = match BrowserSession::launch(SessionConfig {
+        chrome_path: Some(path.clone()),
+        ..SessionConfig::default()
+    })
+    .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            return Check {
+                name: "chromium",
+                ok: false,
+                level: "fail",
+                detail: format!(
+                    "{} could not start a browser session: {error}. On Linux, install the browser's shared libraries (see the README).",
+                    path.display()
+                ),
+            };
+        }
+    };
+    session.shutdown().await;
+
+    match std::process::Command::new(&path).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Check {
                 name: "chromium",
                 ok: true,
                 level: "ok",
-                detail: format!("{} ({version})", path.display()),
-            });
+                detail: format!("{} ({version}; session launch passed)", path.display()),
+            }
         }
-        Err(e) => checks.push(Check {
+        Ok(out) => Check {
             name: "chromium",
             ok: false,
             level: "fail",
-            detail: format!("not found: {e}. Run 'flashbrowse setup'."),
-        }),
+            detail: format!(
+                "{} session launch passed but --version failed (exit {:?}): {}",
+                path.display(),
+                out.status.code(),
+                first_line(&String::from_utf8_lossy(&out.stderr))
+            ),
+        },
+        Err(error) => Check {
+            name: "chromium",
+            ok: false,
+            level: "fail",
+            detail: format!("{} could not run --version: {error}", path.display()),
+        },
     }
+}
+
+/// Run all diagnostics and print them. Returns `true` when nothing failed.
+pub async fn run(json_output: bool, chrome_path: Option<PathBuf>) -> anyhow::Result<bool> {
+    let mut checks: Vec<Check> = Vec::new();
+
+    // --- browser ---------------------------------------------------------
+    checks.push(chromium_check(chrome_path.as_ref()).await);
 
     // --- Firefox (future BiDi; informational) ---------------------------
     //
@@ -209,6 +252,18 @@ pub async fn run(json_output: bool) -> anyhow::Result<bool> {
     Ok(!failed)
 }
 
+/// The first non-empty line of `text`, trimmed, for one-line diagnostics.
+///
+/// The browser's failure output is multi-line; a `doctor` check is one line, so
+/// the reason is the first line and the rest is dropped.
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no output")
+        .to_string()
+}
+
 /// Free space in MB on the filesystem holding `path`.
 ///
 /// Uses `df -m` (1 MiB blocks), which is portable across GNU coreutils and
@@ -299,7 +354,7 @@ fn mem_available_mb_windows() -> Option<u64> {
         .args([
             "-NoProfile",
             "-Command",
-            "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB",
+            "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory",
         ])
         .output()
         .ok()?;
@@ -307,7 +362,7 @@ fn mem_available_mb_windows() -> Option<u64> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout);
-    s.trim().parse::<u64>().ok()
+    s.trim().parse::<u64>().ok().map(|kb| kb / 1024)
 }
 
 // Only the `ps`-based orphan scan uses this; Windows counts via PowerShell.
@@ -354,8 +409,54 @@ fn count_orphan_browsers() -> usize {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(test)]
 mod tests {
+    use super::first_line;
+
+    #[cfg(unix)]
+    use super::chromium_check;
+
+    #[test]
+    fn first_line_skips_leading_blank_lines() {
+        assert_eq!(first_line("\n\n  boom  \nmore\n"), "boom");
+        assert_eq!(first_line(""), "no output");
+        assert_eq!(first_line("   \n\t\n"), "no output");
+    }
+
+    /// A binary that only responds to `--version` must not pass doctor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_check_rejects_version_only_stub_and_honors_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "flashbrowse-doctor-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let fake = dir.join("chrome-headless-shell");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Google Chrome 999'; exit 0; fi\nexit 1\n",
+        )
+        .expect("write fake browser");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let check = chromium_check(Some(&fake)).await;
+        assert!(!check.ok, "version-only stub must fail the browser check");
+        assert!(check.detail.contains(fake.to_string_lossy().as_ref()));
+        assert!(check.detail.contains("could not start a browser session"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod cmdline_tests {
     use super::chrome_cmdline_has_flashbrowse_profile;
 
     #[test]
