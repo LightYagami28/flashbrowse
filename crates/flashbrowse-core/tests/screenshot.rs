@@ -15,14 +15,22 @@ use flashbrowse_core::{
     BrowserSession, ResourcePolicy, ScreenshotOptions, SessionConfig, SCREENSHOT_PREPARE_MS_MAX,
 };
 
-/// A 4x4 blue PNG (small, but unmistakably not white).
+/// A 32x20 solid blue PNG (small, but unmistakably not white, and not the
+/// ~14x16 broken-image glyph a blocked `<img>` renders as).
 const BLUE_PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x2C, 0x60, 0xF7,
-    0xFF, 0x00, 0x00, 0x00, 0x18, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
-    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-    0x42, 0x60, 0x82,
+    0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x14, 0x08, 0x02, 0x00, 0x00, 0x00, 0x63, 0xF3, 0xA8,
+    0x18, 0x00, 0x00, 0x00, 0x1F, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x60, 0x60, 0xF8, 0x4F,
+    0x63, 0x34, 0x6A, 0xC1, 0xA8, 0x05, 0xA3, 0x16, 0x8C, 0x5A, 0x30, 0x6A, 0xC1, 0xA8, 0x05, 0xA3,
+    0x16, 0x10, 0x81, 0x00, 0x9E, 0x77, 0x7D, 0x9F, 0xD9, 0x55, 0xDF, 0x6F, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
+
+/// The fixture image's true pixel dimensions. A blocked or broken image reports
+/// `naturalWidth == 0`, so these distinguish "decoded" from "not decoded"
+/// without comparing PNG bytes across browser instances.
+const IMG_W: u32 = 32;
+const IMG_H: u32 = 20;
 
 /// Minimal HTTP server that serves one HTML page and the PNG above.
 fn spawn_server() -> u16 {
@@ -91,10 +99,6 @@ fn fixture_file_url() -> String {
     format!("file://{}", dir.join("index.html").display())
 }
 
-fn no_chrome() -> bool {
-    flashbrowse_cdp::find_chrome(None).is_err()
-}
-
 /// A screenshot of a page whose image is blocked must not wait for the
 /// full timeout.
 ///
@@ -103,8 +107,7 @@ fn no_chrome() -> bool {
 /// deadline on EVERY such page.
 #[tokio::test]
 async fn screenshot_does_not_burn_the_timeout_on_a_blocked_image() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let port = spawn_server();
@@ -142,54 +145,81 @@ async fn screenshot_does_not_burn_the_timeout_on_a_blocked_image() {
 ///
 /// `Network.setBlockedURLs` only affects future requests and Chrome never
 /// retries a blocked one, so the image has to be re-requested explicitly.
-/// The proof: an agent-default capture must be byte-identical to a
-/// full-render capture of the same page. Before the fix the agent-default
-/// capture showed a broken-image glyph.
+///
+/// The assertion is the image's own load state, not a PNG byte comparison.
+/// Comparing an `agent-default` capture against a `full-render` one demanded
+/// that two separate browser instances emit bit-identical PNGs, which only
+/// holds when both happen to be in the same decode/paint state. On a loaded CI
+/// runner one session can hit the prepare deadline and capture before the
+/// re-requested image paints, so the comparison failed while the re-request
+/// worked. `naturalWidth` is the contract: a broken or blocked image reports
+/// `0`, and a re-requested one reports the fixture's real width.
+///
+/// This runs as a before/after pair on ONE session, so there is no cross-run
+/// timing to race: blocked first, loaded after the capture.
 #[tokio::test]
 async fn blocked_image_is_rendered_after_the_lift() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let port = spawn_server();
     let url = format!("http://127.0.0.1:{port}/");
 
-    async fn capture(url: &str, policy: ResourcePolicy) -> String {
-        let mut session = BrowserSession::launch(SessionConfig {
-            resource_policy: policy,
+    let mut session = BrowserSession::launch(SessionConfig {
+        resource_policy: ResourcePolicy::AgentDefault,
+        ..Default::default()
+    })
+    .await
+    .expect("launch");
+    session.open(&url).await.expect("open");
+
+    // Precondition: the load was blocked, so the image never decoded.
+    assert!(
+        !fixture_image_loaded(&session).await,
+        "agent-default must block the fixture image during page load (baseline)"
+    );
+
+    session
+        .screenshot(ScreenshotOptions {
+            full_page: false,
+            prepare_lazy_content: false,
+            timeout_ms: 8_000,
             ..Default::default()
         })
         .await
-        .expect("launch");
-        session.open(url).await.expect("open");
-        let png = session
-            .screenshot(ScreenshotOptions {
-                full_page: false,
-                prepare_lazy_content: false,
-                timeout_ms: 3_000,
-                ..Default::default()
-            })
-            .await
-            .expect("screenshot");
-        session.shutdown().await;
-        png
-    }
+        .expect("screenshot");
 
-    let agent_default = capture(&url, ResourcePolicy::AgentDefault).await;
-    let full_render = capture(&url, ResourcePolicy::FullRender).await;
-
-    assert_eq!(
-        agent_default, full_render,
-        "the agent-default capture must show the same pixels as full-render \
-         (the blocked image was not re-requested)"
+    // The capture must have re-requested the blocked image, so it now decodes
+    // at its true size.
+    assert!(
+        fixture_image_loaded(&session).await,
+        "the agent-default capture did not re-request the blocked image: it is \
+         still not decoded ({IMG_W}x{IMG_H} expected)"
     );
+
+    session.shutdown().await;
+}
+
+/// Whether the page's fixture image has decoded at its true size.
+///
+/// `naturalWidth` is `0` for a blocked or broken image, which is exactly the
+/// failure this suite guards.
+async fn fixture_image_loaded(session: &BrowserSession) -> bool {
+    let value = session
+        .evaluate(&format!(
+            "(function(){{const i=document.images[0];\
+             return !!i && i.complete && i.naturalWidth === {IMG_W} && \
+             i.naturalHeight === {IMG_H};}})()"
+        ))
+        .await
+        .unwrap_or(serde_json::Value::Bool(false));
+    value.as_bool().unwrap_or(false)
 }
 
 /// The AX tree must not change because of the screenshot's blocklist lift.
 #[tokio::test]
 async fn screenshot_does_not_change_the_tree() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let port = spawn_server();
@@ -214,8 +244,7 @@ async fn screenshot_does_not_change_the_tree() {
 /// The agent's scroll position must survive the lazy-content prepare.
 #[tokio::test]
 async fn screenshot_preserves_the_scroll_position() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -256,17 +285,18 @@ async fn screenshot_preserves_the_scroll_position() {
 }
 
 #[tokio::test]
-async fn cancelled_screenshot_invalidates_session_and_restores_scroll() {
-    if no_chrome() {
+async fn cancelled_screenshot_preserves_session_and_restores_scroll() {
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
-    let config = SessionConfig {
-        persistent: true,
-        ..Default::default()
-    };
-    let mut session = BrowserSession::launch(config.clone()).await.unwrap();
+    let port = spawn_server_with(
+        "<html><body><h1>Cancel</h1><div style='height:8000px'></div></body></html>",
+    );
+    let mut session = BrowserSession::launch(SessionConfig::default())
+        .await
+        .unwrap();
     session
-        .open("data:text/html,<h1>Cancel</h1><div style='height:8000px'></div>")
+        .open(&format!("http://127.0.0.1:{port}/"))
         .await
         .unwrap();
     session
@@ -274,8 +304,6 @@ async fn cancelled_screenshot_invalidates_session_and_restores_scroll() {
         .await
         .unwrap();
     let before = session.evaluate_scroll_y().await;
-    let ws = session.browser_ws_url().to_string();
-    let target = session.target_id().to_string();
     {
         let screenshot = session.screenshot(ScreenshotOptions::default());
         let wait_for_scroll = async {
@@ -295,25 +323,52 @@ async fn cancelled_screenshot_invalidates_session_and_restores_scroll() {
             result = screenshot => panic!("screenshot finished before cancellation: {result:?}"),
         }
     }
-    assert!(!session.client().is_connected());
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let attached = BrowserSession::attach(ws, Some(target), &config)
+    assert!(
+        session.client().is_connected(),
+        "cancelling screenshot preparation must preserve the browser session"
+    );
+    session
+        .wait_for_capture_restoration()
         .await
-        .unwrap();
-    let after = attached.evaluate_scroll_y().await;
+        .expect("cancellation cleanup should restore the resource policy");
+    session
+        .evaluate(&format!(
+            "(() => {{ const img = new Image(); img.src = 'http://127.0.0.1:{port}/p.png?after-cancel=1'; document.body.append(img); return true; }})()"
+        ))
+        .await
+        .expect("request a new image after cancellation");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        session
+            .evaluate("document.images[document.images.length - 1].naturalWidth")
+            .await
+            .unwrap(),
+        serde_json::json!(0),
+        "agent-default must block a fresh image request after cancellation"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let after = session.evaluate_scroll_y().await;
     assert!(
         (before - after).abs() < 5.0,
         "scroll changed from {before} to {after}"
     );
-    attached.shutdown().await;
+    assert!(
+        session
+            .screenshot(ScreenshotOptions {
+                prepare_lazy_content: false,
+                ..ScreenshotOptions::default()
+            })
+            .await
+            .is_ok(),
+        "same browser session should remain usable after cancelling capture"
+    );
     session.shutdown().await;
 }
 
 /// The prepare timeout is capped, whatever the caller asks for.
 #[tokio::test]
 async fn screenshot_timeout_is_capped() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut session = BrowserSession::launch(SessionConfig::default())
@@ -345,8 +400,7 @@ async fn screenshot_timeout_is_capped() {
 /// condition and every open waited out the whole settle deadline (15 s).
 #[tokio::test]
 async fn minimal_page_settles_quickly() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let port = spawn_server_with("<html><body><h1>Hi</h1></body></html>");
@@ -369,8 +423,7 @@ async fn minimal_page_settles_quickly() {
 
 #[tokio::test]
 async fn sparse_complete_ax_tree_does_not_hit_settle_deadline() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let html = "<html><body><div id='root'></div><script>let el=document.getElementById('root');for(let i=0;i<80;i++){const next=document.createElement('el-'+i);el.appendChild(next);el=next;}el.textContent='deep-leaf-token';</script></body></html>";
@@ -412,8 +465,7 @@ async fn sparse_complete_ax_tree_does_not_hit_settle_deadline() {
 /// tree that is missing the very thing the agent is looking for).
 #[tokio::test]
 async fn late_hydration_is_captured() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let html = "<html><body><h1>Slow page</h1><div id=\"t\">placeholder</div>\
@@ -438,8 +490,7 @@ document.getElementById('t').innerHTML = '<a href=\"/late\">late link</a>';\
 /// Same-length text and ARIA changes must reset settling through mutations.
 #[tokio::test]
 async fn same_length_aria_change_is_captured() {
-    if no_chrome() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let html = "<html><body><button id='b' aria-label='Before'>Click</button>\

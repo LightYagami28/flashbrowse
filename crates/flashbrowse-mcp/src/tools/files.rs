@@ -1,5 +1,42 @@
 use super::*;
 
+/// Parse an optional strictly-positive float (inches). Missing uses `default`;
+/// a present-but-invalid value is an error rather than a silent fallback.
+fn arg_positive_f64(args: &Value, key: &str, default: f64) -> Result<f64, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => {
+            let n = value
+                .as_f64()
+                .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be a number")))?;
+            if !n.is_finite() || n <= 0.0 {
+                return Err(McpError::InvalidParams(format!(
+                    "'{key}' must be a positive number"
+                )));
+            }
+            Ok(n)
+        }
+    }
+}
+
+/// Parse an optional non-negative float (inches). Missing uses `default`.
+fn arg_non_negative_f64(args: &Value, key: &str, default: f64) -> Result<f64, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => {
+            let n = value
+                .as_f64()
+                .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be a number")))?;
+            if !n.is_finite() || n < 0.0 {
+                return Err(McpError::InvalidParams(format!(
+                    "'{key}' must be a non-negative number"
+                )));
+            }
+            Ok(n)
+        }
+    }
+}
+
 pub(super) fn is_windows_reserved_stem(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name);
     matches!(
@@ -70,17 +107,40 @@ pub(super) async fn call_pdf(
             "pdf 'scale' must be a number in 0.1..=2.0".to_string(),
         ));
     }
-    let opts = PdfOptions {
+    let defaults = PdfExportOptions::default();
+    let paper_width = arg_positive_f64(arguments, "paper_width", defaults.paper_width)?;
+    let paper_height = arg_positive_f64(arguments, "paper_height", defaults.paper_height)?;
+    let margin_top = arg_non_negative_f64(arguments, "margin_top", defaults.margin_top)?;
+    let margin_right = arg_non_negative_f64(arguments, "margin_right", defaults.margin_right)?;
+    let margin_bottom = arg_non_negative_f64(arguments, "margin_bottom", defaults.margin_bottom)?;
+    let margin_left = arg_non_negative_f64(arguments, "margin_left", defaults.margin_left)?;
+    let opts = PdfExportOptions {
         landscape: arg_bool(arguments, "landscape"),
         print_background: arguments
             .get("print_background")
             .and_then(Value::as_bool)
             .unwrap_or(true),
         scale,
+        paper_width,
+        paper_height,
+        margin_top,
+        margin_right,
+        margin_bottom,
+        margin_left,
+        prefer_css_page_size: arg_bool(arguments, "prefer_css_page_size"),
+        prepare_lazy_content: arguments
+            .get("prepare_lazy_content")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        timeout_ms: arguments
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(SCREENSHOT_PREPARE_MS_DEFAULT)
+            .clamp(500, SCREENSHOT_PREPARE_MS_MAX),
     };
     let mut guard = handle.lock().await;
     let session = require_session(&mut guard)?;
-    match session.print_to_pdf(opts).await {
+    match session.print_to_pdf_with_options(opts).await {
         Ok(bytes) => {
             // Write to a new file and replace the destination atomically.
             // Renaming replaces a destination symlink instead of following it.

@@ -46,27 +46,36 @@ impl BrowserSession {
                 return Err(CoreError::ActionNotFound(action_id));
             }
         }
-        let mut guard = ScreenshotGuard {
-            client: &self.client,
-            armed: true,
+        let capture_lock = self.lock_faithful_render().await?;
+        let restore_on_drop = self.resource_policy != ResourcePolicy::FullRender;
+        if restore_on_drop {
+            self.faithful_render_restore_needed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let mut guard = FaithfulRenderGuard {
+            client: Arc::clone(&self.client),
+            session_id: self.session_id.clone(),
+            resource_policy: self.resource_policy,
+            restore_needed: Arc::clone(&self.faithful_render_restore_needed),
+            capture_lock: Some(capture_lock),
+            armed: restore_on_drop,
         };
-        let needs_lift = self.resource_policy != ResourcePolicy::FullRender;
-        if needs_lift {
-            self.driver
-                .set_blocklist(blocked_patterns_for_screenshot(self.resource_policy))
-                .await?;
+        let prepare = self
+            .prepare_for_faithful_render(FaithfulRenderOptions {
+                prepare_lazy_content: opts.prepare_lazy_content && opts.action_id.is_none(),
+                timeout_ms: opts.timeout_ms,
+            })
+            .await;
+        if let Err(error) = prepare {
+            if let Err(restore_error) = self.restore_resource_policy().await {
+                tracing::error!(%error, %restore_error, "could not restore resource policy after screenshot preparation failed");
+                return Err(CoreError::NavigationFailed(format!(
+                    "screenshot preparation failed: {error}; resource policy restoration failed: {restore_error}"
+                )));
+            }
+            guard.armed = false;
+            return Err(error);
         }
-        // Re-request images that were blocked during the page load. Without
-        // this the capture shows broken-image glyphs, no matter how long we
-        // wait for them.
-        if needs_lift {
-            self.reload_blocked_images().await?;
-        }
-        if opts.prepare_lazy_content && opts.action_id.is_none() {
-            self.prepare_lazy_content_for_screenshot(opts.full_page)
-                .await?;
-        }
-        self.wait_for_visual_ready(opts.timeout_ms).await?;
         let capture_res = async {
             let clip = if let Some(action_id) = opts.action_id {
                 let backend = *self
@@ -108,13 +117,80 @@ impl BrowserSession {
                 .await
         }
         .await;
-        if needs_lift {
+        self.restore_resource_policy().await?;
+        guard.armed = false;
+        capture_res
+    }
+
+    /// Resolve once pending font loads settle and report the final
+    /// `document.fonts.status` (`"loaded"` when nothing is pending).
+    ///
+    /// Exposed for diagnostics and for tests that assert the faithful-render
+    /// wait actually observed a settled `FontFaceSet`.
+    pub async fn font_status(&self) -> Result<Value, CoreError> {
+        self.driver.await_fonts_ready().await
+    }
+
+    /// Restore the session's configured blocklist after a faithful-render lift.
+    async fn restore_resource_policy(&self) -> Result<(), CoreError> {
+        if self.resource_policy != ResourcePolicy::FullRender {
             self.driver
                 .set_resource_policy(self.resource_policy)
                 .await?;
+            self.faithful_render_restore_needed
+                .store(false, std::sync::atomic::Ordering::Release);
         }
-        guard.armed = false;
-        capture_res
+        Ok(())
+    }
+
+    /// Hold the per-session capture/policy gate and retry a prior deferred
+    /// restoration before allowing another operation to use the session.
+    pub(super) async fn lock_faithful_render(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, CoreError> {
+        let guard = Arc::clone(&self.faithful_render_lock).lock_owned().await;
+        if self
+            .faithful_render_restore_needed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.driver
+                .set_resource_policy(self.resource_policy)
+                .await?;
+            self.faithful_render_restore_needed
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        Ok(guard)
+    }
+
+    /// Lift policy blocks and wait for the page to be visually ready, so a
+    /// screenshot or PDF shows the real page (images and fonts) rather than a
+    /// blocklist-degraded one.
+    ///
+    /// The caller must hold a [`FaithfulRenderGuard`](super::FaithfulRenderGuard)
+    /// and call [`Self::restore_resource_policy`] when done. Under
+    /// [`ResourcePolicy::FullRender`] nothing is lifted and only the readiness
+    /// wait runs.
+    ///
+    /// Lifting the blocklist is **not** enough on its own: `Network.setBlockedURLs`
+    /// only affects future requests, and Chrome never retries a request it
+    /// already blocked, so [`Self::reload_blocked_images`] re-issues them.
+    async fn prepare_for_faithful_render(
+        &self,
+        opts: FaithfulRenderOptions,
+    ) -> Result<(), CoreError> {
+        let needs_lift = self.resource_policy != ResourcePolicy::FullRender;
+        if needs_lift {
+            self.driver
+                .set_blocklist(blocked_patterns_for_screenshot(self.resource_policy))
+                .await?;
+            self.reload_blocked_images().await?;
+            self.reload_blocked_fonts().await?;
+        }
+        if opts.prepare_lazy_content {
+            self.prepare_lazy_content_for_screenshot().await?;
+        }
+        self.wait_for_visual_ready(opts.timeout_ms).await?;
+        Ok(())
     }
 
     /// Apply viewport, timezone, locale, and/or geolocation emulation overrides.
@@ -189,24 +265,82 @@ impl BrowserSession {
     }
 
     /// Render the current page to PDF bytes via `Page.printToPDF`.
+    ///
+    /// Uses the same faithful-render preparation as
+    /// [`Self::screenshot`]: under `agent-default`/`text-only` the font and
+    /// image blocks are lifted, blocked images and fonts are re-requested, and
+    /// the export waits for network, image and font readiness before printing.
+    /// [`ResourcePolicy::FullRender`] skips the lift and only waits.
     pub async fn print_to_pdf(&self, opts: PdfOptions) -> Result<Vec<u8>, CoreError> {
+        self.print_to_pdf_with_options(opts.into()).await
+    }
+
+    /// Render the current page to PDF using paper layout and readiness options.
+    pub async fn print_to_pdf_with_options(
+        &self,
+        opts: PdfExportOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        flashbrowse_cdp::runtime::run(self.print_to_pdf_inner(opts)).await?
+    }
+
+    async fn print_to_pdf_inner(&self, opts: PdfExportOptions) -> Result<Vec<u8>, CoreError> {
         let safe_scale = if opts.scale.is_finite() {
             opts.scale.clamp(0.1, 2.0)
         } else {
             1.0
         };
-        let resp = page::print_to_pdf(
+        let capture_lock = self.lock_faithful_render().await?;
+        let restore_on_drop = self.resource_policy != ResourcePolicy::FullRender;
+        if restore_on_drop {
+            self.faithful_render_restore_needed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let mut guard = FaithfulRenderGuard {
+            client: Arc::clone(&self.client),
+            session_id: self.session_id.clone(),
+            resource_policy: self.resource_policy,
+            restore_needed: Arc::clone(&self.faithful_render_restore_needed),
+            capture_lock: Some(capture_lock),
+            armed: restore_on_drop,
+        };
+        let prepare = self
+            .prepare_for_faithful_render(FaithfulRenderOptions {
+                prepare_lazy_content: opts.prepare_lazy_content,
+                timeout_ms: opts.timeout_ms,
+            })
+            .await;
+        if let Err(error) = prepare {
+            if let Err(restore_error) = self.restore_resource_policy().await {
+                tracing::error!(%error, %restore_error, "could not restore resource policy after PDF preparation failed");
+                return Err(CoreError::NavigationFailed(format!(
+                    "PDF preparation failed: {error}; resource policy restoration failed: {restore_error}"
+                )));
+            }
+            guard.armed = false;
+            return Err(error);
+        }
+        let print_res = page::print_to_pdf_with_layout(
             &self.client,
             &self.session_id,
-            &page::PrintToPdfParams {
-                landscape: Some(opts.landscape),
-                print_background: Some(opts.print_background),
-                scale: Some(safe_scale),
-                paper_width: None,
-                paper_height: None,
+            &page::PrintToPdfParamsWithLayout {
+                params: page::PrintToPdfParams {
+                    landscape: Some(opts.landscape),
+                    print_background: Some(opts.print_background),
+                    scale: Some(safe_scale),
+                    paper_width: Some(opts.paper_width),
+                    paper_height: Some(opts.paper_height),
+                },
+                margin_top: Some(opts.margin_top),
+                margin_right: Some(opts.margin_right),
+                margin_bottom: Some(opts.margin_bottom),
+                margin_left: Some(opts.margin_left),
+                prefer_css_page_size: Some(opts.prefer_css_page_size),
             },
         )
-        .await?;
+        .await;
+        self.restore_resource_policy().await?;
+        guard.armed = false;
+        let resp = print_res?;
         fetch::decode_base64(&resp.data).map_err(CoreError::NavigationFailed)
     }
 
@@ -261,6 +395,186 @@ impl BrowserSession {
         Ok(())
     }
 
+    /// Re-request webfonts that the network layer blocked during page load.
+    ///
+    /// The stylesheet is reprocessed through CDP, which can inspect
+    /// cross-origin stylesheets without changing signed font URLs. A CSS
+    /// stylesheet edit causes Chromium to rebuild its font faces; appending a
+    /// query parameter is unsafe because it can invalidate a signed URL.
+    async fn reload_blocked_fonts(&self) -> Result<(), CoreError> {
+        const INSPECT_STYLESHEET: &str = r#"(function(css, pending) {
+          try {
+            // Imported stylesheets are reported as separate CDP stylesheets.
+            // Remove @import directives only from this detached parser input,
+            // so parsing never starts another network request.
+            const withoutImports = css.replace(/@import\s+(?:url\([^)]*\)|\"[^\"]*\"|'[^']*'|[^;])+;/gi, '');
+            const parsed = new CSSStyleSheet();
+            parsed.replaceSync(withoutImports);
+            const wanted = new Set(pending.map(x => String(x).replace(/^['\"]|['\"]$/g, '').trim().toLowerCase()));
+            const stack = [parsed.cssRules];
+            while (stack.length) {
+              for (const rule of Array.from(stack.pop())) {
+                if (rule.type === CSSRule.FONT_FACE_RULE) {
+                  const family = rule.style.getPropertyValue('font-family').replace(/^['\"]|['\"]$/g, '').trim().toLowerCase();
+                  if (wanted.has(family)) return true;
+                }
+                if (rule.cssRules) stack.push(rule.cssRules);
+              }
+            }
+            return false;
+          } catch (_) {
+            // Keep recovery best-effort for unfamiliar CSS syntax. The family
+            // check avoids rewriting unrelated stylesheets in that case.
+            const lower = css.toLowerCase();
+            return /@font-face/i.test(css) && pending.some(x => lower.includes(String(x).toLowerCase()));
+          }
+        })"#;
+
+        let pending = self
+            .driver
+            .evaluate(
+                r#"(function(){
+                  if (!document.fonts || typeof document.fonts[Symbol.iterator] !== 'function') return [];
+                  const families = new Set();
+                  for (const face of document.fonts) {
+                    if (face.status !== 'loaded') {
+                      families.add(String(face.family).replace(/^['\"]|['\"]$/g, '').trim());
+                    }
+                  }
+                  return [...families];
+                })()"#,
+            )
+            .await?;
+        let Some(pending) = pending.as_array().filter(|items| !items.is_empty()) else {
+            return Ok(());
+        };
+
+        let style_sheets = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let observed_style_sheets = Arc::clone(&style_sheets);
+        let _style_sheet_observer = self.client.events().observe_session_events(
+            &self.session_id,
+            &["CSS.styleSheetAdded"],
+            move |_method, params| {
+                let Some(style_sheet_id) = params
+                    .get("header")
+                    .and_then(|header| header.get("styleSheetId"))
+                    .and_then(Value::as_str)
+                else {
+                    return;
+                };
+                let mut observed = match observed_style_sheets.lock() {
+                    Ok(observed) => observed,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                observed.insert(style_sheet_id.to_owned());
+            },
+        );
+        // Reset CSS instrumentation so repeated captures receive a fresh
+        // inventory, including stylesheets already loaded in this document.
+        let _ = flashbrowse_cdp::protocol::css::disable(&self.client, &self.session_id).await;
+        dom::enable(&self.client, &self.session_id).await?;
+        flashbrowse_cdp::protocol::css::enable(&self.client, &self.session_id).await?;
+
+        // CSS.enable normally emits the inventory before its response, but a
+        // page can still produce stylesheet events immediately afterward.
+        // Collect until a short quiet window, with a hard cap for pages whose
+        // scripts keep adding stylesheets continuously.
+        let collection_started = tokio::time::Instant::now();
+        let collection_deadline = collection_started
+            .checked_add(Duration::from_millis(500))
+            .unwrap_or(collection_started);
+        let mut last_sheet_count = 0;
+        let mut quiet_since = collection_started;
+        loop {
+            let now = tokio::time::Instant::now();
+            let remaining = collection_deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                tracing::debug!(target: "flashbrowse_core::session", "stylesheet inventory collection reached its time limit");
+                break;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+            let current_sheet_count = match style_sheets.lock() {
+                Ok(sheets) => sheets.len(),
+                Err(poisoned) => poisoned.into_inner().len(),
+            };
+            if current_sheet_count != last_sheet_count {
+                last_sheet_count = current_sheet_count;
+                quiet_since = tokio::time::Instant::now();
+            } else if tokio::time::Instant::now().saturating_duration_since(quiet_since)
+                >= Duration::from_millis(50)
+            {
+                break;
+            }
+        }
+
+        // The observer runs synchronously on the CDP reader, so it cannot miss
+        // sheets when a page emits more events than the broadcast buffer holds.
+        let sheets = match style_sheets.lock() {
+            Ok(sheets) => sheets.iter().cloned().collect::<Vec<_>>(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>(),
+        };
+
+        let pending_json = serde_json::to_string(pending)?;
+        let mut retried = 0usize;
+        for style_sheet_id in sheets {
+            let sheet = match flashbrowse_cdp::protocol::css::get_style_sheet_text(
+                &self.client,
+                &self.session_id,
+                &style_sheet_id,
+            )
+            .await
+            {
+                Ok(sheet) => sheet,
+                Err(error) => {
+                    tracing::debug!(target: "flashbrowse_core::session", %error, "could not inspect stylesheet during font recovery");
+                    continue;
+                }
+            };
+            let sheet_json = serde_json::to_string(&sheet.text)?;
+            let inspect = [
+                INSPECT_STYLESHEET,
+                "(",
+                &sheet_json,
+                ",",
+                &pending_json,
+                ")",
+            ]
+            .concat();
+            if self.driver.evaluate(&inspect).await? != Value::Bool(true) {
+                continue;
+            }
+
+            // Toggle only terminal whitespace. It causes Chromium to reparse
+            // the stylesheet while preserving its rules and every resource URL.
+            let base = sheet.text.trim_end_matches(char::is_whitespace);
+            let retry_text = if base.len() == sheet.text.len() {
+                format!("{}\n", sheet.text)
+            } else {
+                base.to_string()
+            };
+            if retry_text == sheet.text {
+                continue;
+            }
+            match flashbrowse_cdp::protocol::css::set_style_sheet_text(
+                &self.client,
+                &self.session_id,
+                &style_sheet_id,
+                &retry_text,
+            )
+            .await
+            {
+                Ok(()) => retried = retried.saturating_add(1),
+                Err(error) => {
+                    tracing::debug!(target: "flashbrowse_core::session", %error, "could not reprocess stylesheet during font recovery")
+                }
+            }
+        }
+        if retried > 0 {
+            tracing::debug!(target: "flashbrowse_core::session", stylesheets = retried, "reprocessed stylesheets containing blocked fonts");
+        }
+        Ok(())
+    }
+
     /// Surface lazy-loaded content before a capture.
     ///
     /// The page is scrolled through so that `loading="lazy"` images start
@@ -268,7 +582,7 @@ impl BrowserSession {
     /// restore matters: the agent asked for a picture of what it is currently
     /// looking at, so snapping the viewport back to the top would destroy
     /// that context.
-    async fn prepare_lazy_content_for_screenshot(&self, full_page: bool) -> Result<(), CoreError> {
+    async fn prepare_lazy_content_for_screenshot(&self) -> Result<(), CoreError> {
         // Remember where the agent was. The value is held here (not on
         // `window`) so nothing is left behind in the page's global scope.
         let saved_y = self
@@ -279,17 +593,18 @@ impl BrowserSession {
             .ok_or_else(|| {
                 CoreError::NavigationFailed("could not read the page scroll position".to_string())
             })?;
-        let target = if full_page { 0.0 } else { saved_y };
         let script = format!(
             r#"(function(){{
       try {{
-      const h = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+      const root = document.documentElement;
+      if (!root) return true;
+      const h = Math.max(document.body ? document.body.scrollHeight : 0, root.scrollHeight || 0);
       const step = Math.max(400, window.innerHeight);
       for (let y = 0; y < h; y += step) {{ window.scrollTo(0, y); }}
       return true;
       }} finally {{
         const key = Symbol.for('flashbrowse.screenshot.scroll.restore');
-        window[key] = setTimeout(() => {{ delete window[key]; window.scrollTo(0, {target}); }}, 150);
+        window[key] = setTimeout(() => {{ delete window[key]; window.scrollTo(0, {saved_y}); }}, 150);
       }}
     }})()"#
         );
@@ -297,7 +612,7 @@ impl BrowserSession {
         // Let the page restore its viewport before preparing the capture.
         tokio::time::sleep(Duration::from_millis(150)).await;
         self.driver
-                .evaluate(&format!("(() => {{ const key = Symbol.for('flashbrowse.screenshot.scroll.restore'); clearTimeout(window[key]); delete window[key]; window.scrollTo(0, {target}); return true; }})()"))
+                .evaluate(&format!("(() => {{ const key = Symbol.for('flashbrowse.screenshot.scroll.restore'); clearTimeout(window[key]); delete window[key]; window.scrollTo(0, {saved_y}); return true; }})()"))
                 .await?;
         Ok(())
     }
@@ -310,17 +625,48 @@ impl BrowserSession {
                 .unwrap_or(now)
         };
         let quiet_ms = 350u64;
+        // Fonts are awaited once (not polled): `document.fonts.ready` resolves
+        // when the currently-pending loads settle, so a single await is both
+        // cheaper and more accurate than re-checking `status` in the loop.
+        // A page with no webfonts reports `loaded` immediately.
+        //
+        // Bounded by the prepare budget, not the 15 s CDP call timeout: a page
+        // whose font request hangs must not turn a 500 ms screenshot into a
+        // 15 s stall of the (serial) MCP server. On timeout the loop's own
+        // deadline decides, so behavior stays best-effort.
+        let budget_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let fonts_ok = match tokio::time::timeout(budget_remaining, self.driver.await_fonts_ready())
+            .await
+        {
+            Ok(Ok(value)) => value.as_str() == Some("loaded"),
+            Ok(Err(error)) => {
+                tracing::debug!(target: "flashbrowse_core::session", %error, "font readiness check failed; proceeding");
+                false
+            }
+            Err(_) => {
+                tracing::debug!(target: "flashbrowse_core::session", "font readiness wait exceeded the prepare budget");
+                false
+            }
+        };
         loop {
             if tokio::time::Instant::now() >= deadline {
-                tracing::warn!(target: "flashbrowse_core::session", "screenshot prepare deadline reached - capturing best effort");
+                tracing::warn!(target: "flashbrowse_core::session", "faithful-render prepare deadline reached; capturing best effort");
                 break;
             }
             let net_idle = self.net.idle(quiet_ms);
-            let images_ok = self.images_ready().await?;
-            if net_idle && images_ok {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let images_ok = match tokio::time::timeout(remaining, self.images_ready()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    tracing::debug!(target: "flashbrowse_core::session", "image readiness check exceeded the prepare budget");
+                    break;
+                }
+            };
+            if net_idle && images_ok && fonts_ok {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
         }
         Ok(())
     }

@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::CdpError;
 use crate::transport::CdpClient;
 
+/// `DOM.enable`.
+pub async fn enable(client: &CdpClient, session_id: &str) -> Result<(), CdpError> {
+    let _: serde_json::Value = client
+        .send(Some(session_id), "DOM.enable", serde_json::json!({}))
+        .await?;
+    Ok(())
+}
+
 /// Params for `DOM.getBoxModel`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

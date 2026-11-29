@@ -48,8 +48,8 @@ pub use observability_session::{ConsoleEntry, NetworkEntry, RouteRule};
 pub use resource_policy::ResourcePolicy;
 pub use session::{
     BrowserSession, CoreError, DetachedSession, DialogInfo, DialogPolicy, EmulationOptions,
-    GeolocationOptions, PdfOptions, ScreenshotOptions, SessionConfig, ViewportOptions,
-    WaitCondition, SCREENSHOT_PREPARE_MS_DEFAULT, SCREENSHOT_PREPARE_MS_MAX,
+    GeolocationOptions, PdfExportOptions, PdfOptions, ScreenshotOptions, SessionConfig,
+    ViewportOptions, WaitCondition, SCREENSHOT_PREPARE_MS_DEFAULT, SCREENSHOT_PREPARE_MS_MAX,
 };
 pub use stealth::StealthProfile;
 pub use tree::{

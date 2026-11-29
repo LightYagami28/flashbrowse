@@ -2,33 +2,77 @@ use super::*;
 
 #[cfg(test)]
 mod settle_shadow_tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{target, BrowserContextCleanup, BrowserSession, SessionConfig};
+    use super::{
+        schedule_faithful_render_restore, target, BrowserContextCleanup, BrowserSession,
+        SessionConfig,
+    };
+
+    #[tokio::test]
+    async fn deferred_capture_restore_holds_the_gate_until_complete() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let owned_gate = Arc::clone(&gate).lock_owned().await;
+        let restore_needed = Arc::new(AtomicBool::new(true));
+        let task_state = Arc::clone(&restore_needed);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+
+        schedule_faithful_render_restore(owned_gate, task_state, async move {
+            let _ = started_tx.send(());
+            finish_rx
+                .await
+                .map_err(|_| "test restore was cancelled".to_string())
+        })
+        .expect("schedule deferred restore");
+        started_rx.await.expect("restore task started");
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), Arc::clone(&gate).lock_owned())
+                .await
+                .is_err(),
+            "a later capture must wait for the deferred restore"
+        );
+        finish_tx.send(()).expect("release deferred restore");
+        let _next_capture = tokio::time::timeout(Duration::from_secs(1), gate.lock_owned())
+            .await
+            .expect("deferred restore should release the gate");
+        assert!(!restore_needed.load(Ordering::Acquire));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn screenshot_guard_disconnects_the_client_during_unwind() {
-        use super::ScreenshotGuard;
+    async fn faithful_render_guard_keeps_the_client_connected_during_unwind() {
+        use super::FaithfulRenderGuard;
         use tokio::io::duplex;
 
         let (client_rx, _peer_tx) = duplex(16);
         let (_peer_rx, client_tx) = duplex(16);
-        let client = flashbrowse_cdp::CdpClient::connect_pipe(client_rx, client_tx)
-            .await
-            .expect("create an in-memory CDP client");
+        let client = Arc::new(
+            flashbrowse_cdp::CdpClient::connect_pipe(client_rx, client_tx)
+                .await
+                .expect("create an in-memory CDP client"),
+        );
+        let capture_lock = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ScreenshotGuard {
-                client: &client,
+            let _guard = FaithfulRenderGuard {
+                client: Arc::clone(&client),
+                session_id: "test-session".to_string(),
+                resource_policy: super::ResourcePolicy::AgentDefault,
+                restore_needed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                capture_lock: Some(capture_lock),
                 armed: true,
             };
-            panic!("simulate a screenshot preparation panic");
+            panic!("simulate a faithful-render preparation panic");
         }));
 
         assert!(panic.is_err());
         assert!(
-            !client.is_connected(),
-            "a partially prepared screenshot must invalidate its CDP session"
+            client.is_connected(),
+            "capture unwinding must not disconnect the CDP client"
         );
     }
 
@@ -52,7 +96,7 @@ mod settle_shadow_tests {
 
     #[tokio::test]
     async fn dropped_browser_context_guard_schedules_context_disposal() {
-        if flashbrowse_cdp::find_chrome(None).is_err() {
+        if flashbrowse_cdp::test_support::skip_no_chrome() {
             return;
         }
         let session = match BrowserSession::launch(SessionConfig {
@@ -63,7 +107,9 @@ mod settle_shadow_tests {
         {
             Ok(session) => session,
             Err(error) => {
-                eprintln!("SKIP: Chrome could not launch for context cleanup test: {error}");
+                flashbrowse_cdp::test_support::skip(&format!(
+                    "Chrome could not launch for the context cleanup test: {error}"
+                ));
                 return;
             }
         };
@@ -107,7 +153,7 @@ mod settle_shadow_tests {
 
     #[tokio::test]
     async fn externally_closed_active_page_recovers_inside_its_browser_context() {
-        if flashbrowse_cdp::find_chrome(None).is_err() {
+        if flashbrowse_cdp::test_support::skip_no_chrome() {
             return;
         }
         let config = SessionConfig {
@@ -117,7 +163,9 @@ mod settle_shadow_tests {
         let default_session = match BrowserSession::launch(config.clone()).await {
             Ok(session) => session,
             Err(error) => {
-                eprintln!("SKIP: Chrome could not launch for tab recovery test: {error}");
+                flashbrowse_cdp::test_support::skip(&format!(
+                    "Chrome could not launch for the tab recovery test: {error}"
+                ));
                 return;
             }
         };

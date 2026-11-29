@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use crate::protocol::{McpError, ToolResult};
 use flashbrowse_core::actions::ScrollDirection;
 use flashbrowse_core::{
-    normalize_url, BrowserSession, EmulationOptions, GeolocationOptions, PdfOptions,
+    normalize_url, BrowserSession, EmulationOptions, GeolocationOptions, PdfExportOptions,
     ResourcePolicy, RouteRule, ScreenshotOptions, SessionConfig, ViewportOptions, WaitCondition,
     SCREENSHOT_PREPARE_MS_DEFAULT, SCREENSHOT_PREPARE_MS_MAX,
 };
@@ -97,7 +97,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "full_page": {"type": "boolean", "default": false},
                     "action_id": {"type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Optional action_id to clip the PNG to that element's bounding box"},
                     "prepare_lazy_content": {"type": "boolean", "description": "Scroll the page to surface lazy-loaded images", "default": true},
-                    "timeout_ms": {"type": "integer", "minimum": 0, "description": "Max ms to wait before best-effort capture (500-60000)", "default": 8000}
+                    "timeout_ms": {"type": "integer", "minimum": 0, "description": "Readiness polling budget after resource and lazy-content preparation; clamped to 500-60000 ms. Preparation time is additional.", "default": 8000}
                 }
             }
         }),
@@ -288,14 +288,23 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         serde_json::json!({
             "name": "browser_pdf",
-            "description": "Exports the current page to a PDF file confined under the configured MCP file root's pdfs directory and returns {path, bytes}.",
+            "description": "Exports the current page to a PDF file confined under the configured MCP file root's pdfs directory and returns {path, bytes}. Temporarily lifts font/image blocks, retries blocked resources, and performs a bounded best-effort readiness wait before printing. Preparation work can add time beyond timeout_ms.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Simple file name without path or extension"},
                     "landscape": {"type": "boolean", "default": false},
                     "print_background": {"type": "boolean", "default": true},
-                    "scale": {"type": "number", "default": 1.0}
+                    "scale": {"type": "number", "minimum": 0.1, "maximum": 2.0, "default": 1.0},
+                    "paper_width": {"type": "number", "exclusiveMinimum": 0, "description": "Fallback paper width in inches (default 8.5); an applicable CSS @page size takes precedence when prefer_css_page_size is true"},
+                    "paper_height": {"type": "number", "exclusiveMinimum": 0, "description": "Fallback paper height in inches (default 11); an applicable CSS @page size takes precedence when prefer_css_page_size is true"},
+                    "margin_top": {"type": "number", "minimum": 0, "description": "Top margin in inches (default ~0.39)"},
+                    "margin_right": {"type": "number", "minimum": 0, "description": "Right margin in inches (default ~0.39)"},
+                    "margin_bottom": {"type": "number", "minimum": 0, "description": "Bottom margin in inches (default ~0.39)"},
+                    "margin_left": {"type": "number", "minimum": 0, "description": "Left margin in inches (default ~0.39)"},
+                    "prefer_css_page_size": {"type": "boolean", "default": false, "description": "Prefer a size declared by the page's CSS @page rule; paper_width/paper_height are used when no CSS page size is declared"},
+                    "prepare_lazy_content": {"type": "boolean", "default": true, "description": "Scroll the page to surface lazy-loaded images before export"},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "description": "Readiness polling budget after resource and lazy-content preparation; clamped to 500-60000 ms. Preparation time is additional.", "default": 8000}
                 },
                 "required": ["name"]
             }
@@ -505,6 +514,13 @@ async fn call_tool_inner(
     default_config: &SessionConfig,
 ) -> Result<ToolResult, McpError> {
     validate_tool_arguments(name, arguments)?;
+    {
+        let mut sessions = handle.lock().await;
+        sessions
+            .wait_for_capture_restoration()
+            .await
+            .map_err(McpError::Internal)?;
+    }
     let started = std::time::Instant::now();
     let result = match name {
         "browser_open" => navigation::call_open(arguments, handle, default_config).await,

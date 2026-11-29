@@ -1,7 +1,9 @@
 //! High-level browser session controller.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,24 +98,85 @@ impl Drop for BrowserContextCleanup {
     }
 }
 
-/// Close the CDP client if screenshot preparation exits before restoring the
-/// active resource policy. This also runs while an internal panic unwinds, so
-/// callers cannot keep using a session with screenshot-only policy applied.
-struct ScreenshotGuard<'a> {
-    client: &'a CdpClient,
+/// Restore the configured resource policy if capture is cancelled or panics.
+///
+/// Normal errors use the awaited restoration path. `Drop` schedules the same
+/// restoration for cancellation or unwinding, preserving the browser client
+/// and its isolated contexts whenever the CDP connection remains usable.
+struct FaithfulRenderGuard {
+    client: Arc<CdpClient>,
+    session_id: String,
+    resource_policy: ResourcePolicy,
+    restore_needed: Arc<AtomicBool>,
+    capture_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     armed: bool,
 }
 
-impl Drop for ScreenshotGuard<'_> {
+impl Drop for FaithfulRenderGuard {
     fn drop(&mut self) {
-        if self.armed {
-            if let Err(payload) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.shutdown()))
+        if !self.armed {
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let session_id = self.session_id.clone();
+        let patterns = blocked_patterns(self.resource_policy);
+        let restore_needed = Arc::clone(&self.restore_needed);
+        let Some(capture_lock) = self.capture_lock.take() else {
+            return;
+        };
+        let restore = async move {
+            match flashbrowse_cdp::runtime::run(network::set_blocked_urls(
+                &client,
+                &session_id,
+                patterns,
+            ))
+            .await
             {
-                flashbrowse_cdp::runtime::discard_panic_payload(payload);
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) | Err(error) => Err(error.to_string()),
             }
+        };
+        let schedule = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match schedule_faithful_render_restore(capture_lock, restore_needed, restore) {
+                Ok(()) => {}
+                Err(error) => {
+                    self.restore_needed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    tracing::warn!(target: "flashbrowse_core::session", %error, "could not schedule resource policy restoration");
+                }
+            }
+        }));
+        if let Err(payload) = schedule {
+            self.restore_needed
+                .store(true, std::sync::atomic::Ordering::Release);
+            drop(self.capture_lock.take());
+            flashbrowse_cdp::runtime::discard_panic_payload(payload);
         }
     }
+}
+
+fn schedule_faithful_render_restore<F>(
+    capture_lock: tokio::sync::OwnedMutexGuard<()>,
+    restore_needed: Arc<AtomicBool>,
+    restore: F,
+) -> Result<(), CdpError>
+where
+    F: Future<Output = Result<(), String>> + Send + 'static,
+{
+    flashbrowse_cdp::runtime::spawn(async move {
+        match restore.await {
+            Ok(()) => {
+                restore_needed.store(false, std::sync::atomic::Ordering::Release);
+                tracing::debug!(target: "flashbrowse_core::session", "restored resource policy after capture cancellation");
+            }
+            Err(error) => {
+                restore_needed.store(true, std::sync::atomic::Ordering::Release);
+                tracing::warn!(target: "flashbrowse_core::session", %error, "deferred resource policy restoration failed");
+            }
+        }
+        drop(capture_lock);
+    })?;
+    Ok(())
 }
 
 const SETTLE_DOM_STATS_JS: &str = r#"(() => {
@@ -504,7 +567,8 @@ pub struct ScreenshotOptions {
     pub full_page: bool,
     /// Scroll the document to surface lazy-loaded images before capture.
     pub prepare_lazy_content: bool,
-    /// Max time to wait for network/images before best-effort capture.
+    /// Readiness polling budget after resource and lazy-content preparation.
+    /// Clamped to 500-60,000 ms; preparation time is additional.
     pub timeout_ms: u64,
     /// Optional element ID to clip the screenshot to its bounding box.
     pub action_id: Option<u32>,
@@ -519,6 +583,15 @@ impl Default for ScreenshotOptions {
             action_id: None,
         }
     }
+}
+
+/// Preparation options for [`BrowserSession::prepare_for_faithful_render`].
+#[derive(Debug, Clone, Copy)]
+struct FaithfulRenderOptions {
+    /// Scroll the document to surface lazy-loaded images before capture.
+    prepare_lazy_content: bool,
+    /// Readiness polling budget after preparation; preparation time is additional.
+    timeout_ms: u64,
 }
 
 /// Viewport dimensions for [`BrowserSession::emulate`].
@@ -547,7 +620,7 @@ pub struct EmulationOptions {
     pub geolocation: Option<GeolocationOptions>,
 }
 
-/// Options for [`BrowserSession::print_to_pdf`].
+/// Basic options for [`BrowserSession::print_to_pdf`].
 #[derive(Debug, Clone)]
 pub struct PdfOptions {
     pub landscape: bool,
@@ -565,14 +638,79 @@ impl Default for PdfOptions {
     }
 }
 
-/// Default cap on screenshot prepare time (milliseconds).
+/// Extended options for [`BrowserSession::print_to_pdf_with_options`].
+///
+/// Kept separate from [`PdfOptions`] so existing Rust callers that construct
+/// that public struct continue to compile.
+///
+/// Paper dimensions and margins are in inches. Defaults match Chromium: US
+/// Letter (8.5 x 11 in) with 1 cm (~0.39 in) margins. When
+/// `prefer_css_page_size` is true and the page declares a CSS `@page` size,
+/// that size takes precedence over `paper_width`/`paper_height`. Those
+/// dimensions remain the fallback when no CSS page size is declared.
+#[derive(Debug, Clone)]
+pub struct PdfExportOptions {
+    pub landscape: bool,
+    pub print_background: bool,
+    pub scale: f64,
+    /// Fallback paper width in inches.
+    pub paper_width: f64,
+    /// Fallback paper height in inches.
+    pub paper_height: f64,
+    /// Top margin in inches.
+    pub margin_top: f64,
+    /// Right margin in inches.
+    pub margin_right: f64,
+    /// Bottom margin in inches.
+    pub margin_bottom: f64,
+    /// Left margin in inches.
+    pub margin_left: f64,
+    /// Prefer a size defined by the CSS `@page` rule when present.
+    pub prefer_css_page_size: bool,
+    /// Scroll the document to surface lazy-loaded images before capture.
+    pub prepare_lazy_content: bool,
+    /// Readiness polling budget after preparation; preparation time is additional.
+    pub timeout_ms: u64,
+}
+
+impl Default for PdfExportOptions {
+    fn default() -> Self {
+        Self {
+            landscape: false,
+            print_background: true,
+            scale: 1.0,
+            paper_width: 8.5,
+            paper_height: 11.0,
+            // Chromium's default margin is 1 cm.
+            margin_top: 0.393_700_787_4,
+            margin_right: 0.393_700_787_4,
+            margin_bottom: 0.393_700_787_4,
+            margin_left: 0.393_700_787_4,
+            prefer_css_page_size: false,
+            prepare_lazy_content: true,
+            timeout_ms: SCREENSHOT_PREPARE_MS_DEFAULT,
+        }
+    }
+}
+
+impl From<PdfOptions> for PdfExportOptions {
+    fn from(options: PdfOptions) -> Self {
+        Self {
+            landscape: options.landscape,
+            print_background: options.print_background,
+            scale: options.scale,
+            ..Self::default()
+        }
+    }
+}
+
+/// Default readiness polling budget after preparation (milliseconds).
 pub const SCREENSHOT_PREPARE_MS_DEFAULT: u64 = 8_000;
 
-/// Hard ceiling on screenshot prepare time (milliseconds).
+/// Hard ceiling on readiness polling after preparation (milliseconds).
 ///
-/// An agent could otherwise ask for a 24-hour wait and pin the (serial) MCP
-/// server for the whole time. 60 s is far beyond any real page and still
-/// bounded.
+/// An agent could otherwise ask for a 24-hour polling wait and pin the (serial)
+/// MCP server. This cap does not include resource or lazy-content preparation.
 pub const SCREENSHOT_PREPARE_MS_MAX: u64 = 60_000;
 
 fn now_ms() -> u64 {
@@ -593,6 +731,10 @@ pub struct BrowserSession {
     session_id: String,
     target_id: String,
     resource_policy: ResourcePolicy,
+    /// Serializes temporary faithful-render policy changes and retains the
+    /// lock until cancellation cleanup has restored the configured policy.
+    faithful_render_lock: Arc<tokio::sync::Mutex<()>>,
+    faithful_render_restore_needed: Arc<AtomicBool>,
     /// Engine-neutral primitives. Held behind the trait object so a BiDi
     /// driver can replace `CdpDriver` without touching the call sites.
     driver: Box<dyn BrowserDriver>,
@@ -622,6 +764,15 @@ pub struct BrowserSession {
 }
 
 impl BrowserSession {
+    /// Wait for any cancelled capture to finish restoring this session's
+    /// network policy. MCP recovery uses this before making the session
+    /// available to another tool call.
+    #[doc(hidden)]
+    pub async fn wait_for_capture_restoration(&self) -> Result<(), CoreError> {
+        let _guard = self.lock_faithful_render().await?;
+        Ok(())
+    }
+
     /// Current action map (`ID → BackendNodeId`).
     pub fn action_map(&self) -> &ActionMap {
         &self.action_map
