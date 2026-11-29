@@ -136,12 +136,17 @@ impl AXNode {
 }
 
 /// Params for `Accessibility.getFullAXTree`.
+///
+/// `depth` caps tree depth and `frame_id` scopes the request to a child frame;
+/// both are the CDP parameter names. `max_depth` remains for source
+/// compatibility with earlier flashbrowse releases, but CDP has no such
+/// parameter and the field is never serialized.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetFullAXTreeParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub max_depth: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_id: Option<String>,

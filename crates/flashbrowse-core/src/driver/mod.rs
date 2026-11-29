@@ -38,6 +38,26 @@ pub trait BrowserDriver: Send + Sync {
     async fn set_blocklist(&self, patterns: Vec<String>) -> Result<(), CoreError>;
     /// Evaluate an expression in the page and return its value.
     async fn evaluate(&self, expression: &str) -> Result<Value, CoreError>;
+    /// Evaluate an expression whose result is a promise, resolving it first.
+    ///
+    /// The default falls back to [`evaluate`](Self::evaluate), which does not
+    /// resolve promises. An engine that can await must override this so
+    /// `await document.fonts.ready`-style waits settle rather than returning a
+    /// `Promise` object.
+    async fn evaluate_awaiting_promise(&self, expression: &str) -> Result<Value, CoreError> {
+        self.evaluate(expression).await
+    }
+    /// Resolve once pending font loads settle (`document.fonts.ready`), then
+    /// return the final `document.fonts.status`.
+    ///
+    /// Engine-neutral: built on [`evaluate_awaiting_promise`](Self::evaluate_awaiting_promise).
+    /// A page with no `FontFaceSet` reports `loaded`.
+    async fn await_fonts_ready(&self) -> Result<Value, CoreError> {
+        self.evaluate_awaiting_promise(
+            "document.fonts && document.fonts.ready ? document.fonts.ready.then(() => document.fonts.status) : 'loaded'",
+        )
+        .await
+    }
     /// Fetch the full accessibility tree.
     async fn get_full_ax_tree(&self) -> Result<Vec<AXNode>, CoreError>;
     /// Fetch the full accessibility tree plus `node_id -> FrameSession`
@@ -72,6 +92,10 @@ impl BrowserDriver for CdpDriver {
 
     async fn evaluate(&self, expression: &str) -> Result<Value, CoreError> {
         CdpDriver::evaluate(self, expression).await
+    }
+
+    async fn evaluate_awaiting_promise(&self, expression: &str) -> Result<Value, CoreError> {
+        CdpDriver::evaluate_awaiting_promise(self, expression).await
     }
 
     async fn get_full_ax_tree(&self) -> Result<Vec<AXNode>, CoreError> {

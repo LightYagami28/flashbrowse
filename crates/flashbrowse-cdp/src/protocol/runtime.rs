@@ -70,10 +70,37 @@ pub struct CallFunctionOnResponse {
 }
 
 /// `Runtime.evaluate` with `returnByValue: true` (markdown extraction, URL/title).
+///
+/// Does not await promises: a returned promise is reported as its `Promise`
+/// object rather than its resolved value. Use [`evaluate_awaiting_promise`]
+/// for an expression that must settle before the result is read.
 pub async fn evaluate(
     client: &CdpClient,
     session_id: &str,
     expression: &str,
+) -> Result<EvaluateResponse, CdpError> {
+    evaluate_with_await(client, session_id, expression, false).await
+}
+
+/// `Runtime.evaluate` that resolves a returned promise before returning.
+///
+/// Chrome resolves the promise and reports its value (or the rejection) in
+/// `result`/`exceptionDetails`. Bounded by the same 15 s `CALL_TIMEOUT` as any
+/// other CDP call, so a promise that never settles fails with `CdpError::Timeout`
+/// instead of hanging the caller.
+pub async fn evaluate_awaiting_promise(
+    client: &CdpClient,
+    session_id: &str,
+    expression: &str,
+) -> Result<EvaluateResponse, CdpError> {
+    evaluate_with_await(client, session_id, expression, true).await
+}
+
+async fn evaluate_with_await(
+    client: &CdpClient,
+    session_id: &str,
+    expression: &str,
+    await_promise: bool,
 ) -> Result<EvaluateResponse, CdpError> {
     client
         .send_typed(
@@ -81,7 +108,7 @@ pub async fn evaluate(
             "Runtime.evaluate",
             &EvaluateParams {
                 expression: expression.to_string(),
-                await_promise: Some(false),
+                await_promise: Some(await_promise),
                 return_by_value: Some(true),
             },
         )
@@ -89,12 +116,55 @@ pub async fn evaluate(
 }
 
 /// `Runtime.callFunctionOn` - run a function against a resolved JS object.
+///
+/// Does not await promises: a returned promise is reported as its `Promise`
+/// object rather than its resolved value. Use
+/// [`call_function_on_awaiting_promise`] when the function must settle first.
 pub fn call_function_on<'a>(
     client: &'a CdpClient,
     session_id: &'a str,
     object_id: &'a str,
     function_declaration: &'a str,
     args: Vec<Value>,
+) -> impl std::future::Future<Output = Result<CallFunctionOnResponse, CdpError>> + 'a {
+    call_function_on_with_await(
+        client,
+        session_id,
+        object_id,
+        function_declaration,
+        args,
+        false,
+    )
+}
+
+/// `Runtime.callFunctionOn` that resolves a returned promise before returning.
+///
+/// Bounded by the same 15 s `CALL_TIMEOUT` as any other CDP call, so a promise
+/// that never settles fails with `CdpError::Timeout` instead of hanging.
+pub fn call_function_on_awaiting_promise<'a>(
+    client: &'a CdpClient,
+    session_id: &'a str,
+    object_id: &'a str,
+    function_declaration: &'a str,
+    args: Vec<Value>,
+) -> impl std::future::Future<Output = Result<CallFunctionOnResponse, CdpError>> + 'a {
+    call_function_on_with_await(
+        client,
+        session_id,
+        object_id,
+        function_declaration,
+        args,
+        true,
+    )
+}
+
+fn call_function_on_with_await<'a>(
+    client: &'a CdpClient,
+    session_id: &'a str,
+    object_id: &'a str,
+    function_declaration: &'a str,
+    args: Vec<Value>,
+    await_promise: bool,
 ) -> impl std::future::Future<Output = Result<CallFunctionOnResponse, CdpError>> + 'a {
     let args = if let Some(error) = args
         .iter()
@@ -117,7 +187,7 @@ pub fn call_function_on<'a>(
                     object_id: object_id.to_string(),
                     arguments: Some(args?),
                     return_by_value: Some(true),
-                    await_promise: Some(false),
+                    await_promise: Some(await_promise),
                 },
             )
             .await

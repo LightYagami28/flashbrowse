@@ -311,6 +311,18 @@ impl CdpDriver {
         Ok(r.result.value.unwrap_or(Value::Null))
     }
 
+    /// Like [`Self::evaluate`], but resolves a returned promise first.
+    pub async fn evaluate_awaiting_promise(&self, expression: &str) -> Result<Value, CoreError> {
+        let r =
+            runtime::evaluate_awaiting_promise(&self.client, &self.session_id, expression).await?;
+        if let Some(details) = r.exception_details {
+            return Err(CoreError::NavigationFailed(format!(
+                "page evaluation failed: {details}"
+            )));
+        }
+        Ok(r.result.value.unwrap_or(Value::Null))
+    }
+
     pub async fn get_full_ax_tree(&self) -> Result<Vec<accessibility::AXNode>, CoreError> {
         let (nodes, _) = self.get_full_ax_tree_with_sessions().await?;
         Ok(nodes)

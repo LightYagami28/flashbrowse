@@ -217,6 +217,90 @@ mod tests {
     }
 
     #[test]
+    fn observer_panic_does_not_stop_later_observers_or_subscribers() {
+        use super::EventEmitter;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let emitter = EventEmitter::new();
+        let seen = Arc::new(AtomicUsize::new(0));
+
+        // First observer panics; it must be contained.
+        let _panicking = emitter.observe_session_events("sid", &["M"], |_m, _p| {
+            panic!("injected observer panic");
+        });
+        // Second observer must still run for the same event.
+        let seen_clone = Arc::clone(&seen);
+        let _counting = emitter.observe_session_events("sid", &["M"], move |_m, _p| {
+            seen_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        // A subscriber must still receive the event.
+        let mut rx = emitter.subscribe("M");
+
+        emitter.emit_with_session("M", Some("sid".to_string()), json!({"n": 1}));
+
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "an observer panic must not stop later observers"
+        );
+        assert!(
+            rx.try_recv().is_ok(),
+            "an observer panic must not stop subscriber delivery"
+        );
+        assert_eq!(emitter.event_count("M"), 1);
+    }
+
+    #[test]
+    fn dropping_observer_unregisters_it() {
+        use super::EventEmitter;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let emitter = EventEmitter::new();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen);
+        let observer = emitter.observe_session_events("sid", &["M"], move |_m, _p| {
+            seen_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        emitter.emit_with_session("M", Some("sid".to_string()), json!({}));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+        drop(observer);
+        emitter.emit_with_session("M", Some("sid".to_string()), json!({}));
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "a dropped observer must not receive further events"
+        );
+    }
+
+    #[test]
+    fn observer_only_fires_for_its_own_session() {
+        use super::EventEmitter;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let emitter = EventEmitter::new();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen);
+        let _observer = emitter.observe_session_events("sid-a", &["M"], move |_m, _p| {
+            seen_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        emitter.emit_with_session("M", Some("sid-b".to_string()), json!({}));
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            0,
+            "wrong session must not fire"
+        );
+
+        emitter.emit_with_session("M", Some("sid-a".to_string()), json!({}));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn session_envelope_preserves_session_id() {
         let emitter = EventEmitter::new();
         let mut raw_rx = emitter.subscribe("Runtime.consoleAPICalled");

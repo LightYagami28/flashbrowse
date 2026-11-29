@@ -274,6 +274,14 @@ pub async fn capture_screenshot_clipped(
 }
 
 /// Params for `Page.printToPDF`.
+///
+/// Paper dimensions and margins are in inches. When `prefer_css_page_size` is
+/// set, Chromium takes the sheet size from the page's `@page` rule and ignores
+/// `paper_width`/`paper_height`.
+///
+/// This is the stable parameter struct from earlier flashbrowse releases.
+/// Extended paper layout options live in [`PrintToPdfParamsWithLayout`] so
+/// adding them does not break callers that construct this public struct.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintToPdfParams {
@@ -289,6 +297,25 @@ pub struct PrintToPdfParams {
     pub paper_height: Option<f64>,
 }
 
+/// Extended `Page.printToPDF` parameters with margins and CSS page-size choice.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintToPdfParamsWithLayout {
+    #[serde(flatten)]
+    pub params: PrintToPdfParams,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_top: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_right: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_bottom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_left: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "preferCSSPageSize")]
+    pub prefer_css_page_size: Option<bool>,
+}
+
 /// Response of `Page.printToPDF` (base64-encoded PDF bytes).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -301,6 +328,17 @@ pub async fn print_to_pdf(
     client: &CdpClient,
     session_id: &str,
     params: &PrintToPdfParams,
+) -> Result<PrintToPdfResponse, CdpError> {
+    client
+        .send_typed(Some(session_id), "Page.printToPDF", params)
+        .await
+}
+
+/// `Page.printToPDF` with extended paper layout options.
+pub async fn print_to_pdf_with_layout(
+    client: &CdpClient,
+    session_id: &str,
+    params: &PrintToPdfParamsWithLayout,
 ) -> Result<PrintToPdfResponse, CdpError> {
     client
         .send_typed(Some(session_id), "Page.printToPDF", params)

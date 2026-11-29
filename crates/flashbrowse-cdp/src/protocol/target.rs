@@ -6,11 +6,15 @@ use crate::error::CdpError;
 use crate::transport::CdpClient;
 
 /// Params for `Target.createTarget`.
+///
+/// `headless` remains for source compatibility with earlier flashbrowse
+/// releases, but headlessness is a browser-launch flag, not a `createTarget`
+/// parameter, so this field is never serialized.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTargetParams {
     pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub headless: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_context_id: Option<String>,

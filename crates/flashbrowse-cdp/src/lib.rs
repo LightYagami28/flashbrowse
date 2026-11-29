@@ -55,6 +55,8 @@ pub mod events;
 pub mod launcher;
 pub mod protocol;
 pub mod runtime;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod transport;
 
 pub use error::CdpError;
