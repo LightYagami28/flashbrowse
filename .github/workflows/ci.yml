@@ -12,6 +12,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Tests that cannot assert because a dependency is missing must fail the
+  # build, not print SKIP and pass. A PDF test gated on a tool CI never
+  # installed skipped silently for exactly that reason. The steps below
+  # provision what those tests need (a browser, a font).
+  FLASHBROWSE_REQUIRE_TEST_DEPS: "1"
 
 jobs:
   build-test:
@@ -22,6 +27,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      FLASHBROWSE_PREFER_MANAGED: ${{ matrix.os != 'ubuntu-latest' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -31,14 +38,34 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # --- font provisioning --------------------------------------------
+      # The PDF font-readiness test serves a system TTF. The Ubuntu image
+      # ships no general-purpose font (only emoji), and the macOS/Windows
+      # images already have one. Without this the test cannot assert on
+      # Ubuntu, and with FLASHBROWSE_REQUIRE_TEST_DEPS set that is a build
+      # failure rather than a silent skip - which is the intent.
+      - name: Install a font (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
+
       # --- browser provisioning -----------------------------------------
-      # The managed Chrome (~120 MB) is cached across runs, keyed by the
-      # exact Chrome-for-Testing stable version. A new Chrome release
-      # invalidates the key automatically (no stale browser, no manual
-      # cache busting). There is deliberately NO prefix fallback: serving
-      # an older Chrome would silently change what the tests exercise.
+      # Ubuntu uses the Chrome package installed on the hosted runner.
+      # macOS and Windows use cached Chrome-for-Testing pinned to stable.
+      - name: Select system Chrome (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          chrome_path="$(command -v google-chrome-stable || command -v google-chrome || true)"
+          if [[ -z "$chrome_path" || ! -x "$chrome_path" ]]; then
+            echo "Google Chrome is missing from PATH on the Ubuntu runner" >&2
+            exit 1
+          fi
+          echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"
+          echo "Using system Chrome at $chrome_path"
+
       - name: Resolve Chrome-for-Testing stable version
         id: cft
+        if: matrix.os != 'ubuntu-latest'
         shell: bash
         run: |
           ver=$(curl -fsSL --retry 3 \
@@ -49,6 +76,7 @@ jobs:
 
       - name: Restore managed Chrome cache
         id: chrome-cache
+        if: matrix.os != 'ubuntu-latest'
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -60,11 +88,14 @@ jobs:
       # `setup` is idempotent: with a warm cache it prints "already installed"
       # and exits in milliseconds; on a miss it downloads and extracts.
       - name: Provision managed Chrome
+        if: matrix.os != 'ubuntu-latest'
         run: cargo run --release --bin flashbrowse -- setup
+        env:
+          FLASHBROWSE_CHROME_VERSION: ${{ steps.cft.outputs.version }}
         shell: bash
 
       - name: Save managed Chrome cache
-        if: steps.chrome-cache.outputs.cache-hit != 'true'
+        if: matrix.os != 'ubuntu-latest' && steps.chrome-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -74,16 +105,18 @@ jobs:
           key: chrome-${{ matrix.os }}-${{ steps.cft.outputs.version }}
 
       - name: Verify browser provisioning
+        if: matrix.os != 'ubuntu-latest'
         run: cargo run --release --bin flashbrowse -- doctor
         shell: bash
 
       - name: Doctor report (json)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo run --release --bin flashbrowse -- doctor --json > "$RUNNER_TEMP/doctor.json"
         shell: bash
+        run: |
+          cargo run --release --bin flashbrowse -- doctor --json | tee "$RUNNER_TEMP/doctor.json"
 
       - uses: actions/upload-artifact@v7
-        if: matrix.os == 'ubuntu-latest'
+        if: always() && matrix.os == 'ubuntu-latest'
         with:
           name: doctor-report
           path: ${{ runner.temp }}/doctor.json
@@ -95,7 +128,7 @@ jobs:
     name: soak (5 min, linux)
     # Short CI soak: proves the long-running soak harness in scripts/soak.mjs
     # works on a clean runner (no leaked browsers, no drift, no errors).
-    # The full 1-2 h soak is run locally before a release, not in CI.
+    # The full 30-minute release soak is run locally before a release, not in CI.
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
@@ -103,36 +136,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Resolve Chrome-for-Testing stable version
-        id: cft
+      - name: Select system Chrome
         shell: bash
         run: |
-          ver=$(curl -fsSL --retry 3 \
-            https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json \
-            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const v=JSON.parse(s).channels.Stable.version;process.stdout.write(v)})')
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-
-      - name: Restore managed Chrome cache
-        id: chrome-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/flashbrowse/chrome
-          key: chrome-ubuntu-latest-${{ steps.cft.outputs.version }}
-          lookup-only: true
-
-      - name: Provision managed Chrome
-        if: steps.chrome-cache.outputs.cache-hit != 'true'
-        run: cargo run --release --bin flashbrowse -- setup
-        shell: bash
-
-      - name: Save managed Chrome cache
-        if: steps.chrome-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/flashbrowse/chrome
-          key: chrome-ubuntu-latest-${{ steps.cft.outputs.version }}
+          chrome_path="$(command -v google-chrome-stable || command -v google-chrome || true)"
+          if [[ -z "$chrome_path" || ! -x "$chrome_path" ]]; then
+            echo "Google Chrome is missing from PATH on the Ubuntu runner" >&2
+            exit 1
+          fi
+          echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"
+          echo "Using system Chrome at $chrome_path"
 
       - run: cargo build --release --bin flashbrowse
+
+      - name: Browser launch preflight (doctor)
+        shell: bash
+        run: |
+          target/release/flashbrowse doctor --json | tee "$RUNNER_TEMP/soak-doctor.json"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: soak-doctor-report
+          path: ${{ runner.temp }}/soak-doctor.json
+          if-no-files-found: warn
 
       - name: Start local fixture server
         shell: bash

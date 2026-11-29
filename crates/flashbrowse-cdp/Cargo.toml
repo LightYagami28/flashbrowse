@@ -24,8 +24,20 @@ rustix = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 win-handles-sys = "0.1.1"
 
+[features]
+# Test-only helpers shared by every test tree in the workspace. Off for
+# normal builds, so nothing here reaches a released binary.
+test-support = []
+
 [dev-dependencies]
 anyhow = { workspace = true }
+# This crate's own integration tests (`tests/cdp_connection.rs`) use
+# `test_support`, so the feature has to be on for them too. Depending on
+# itself here enables it for the test build only. Without this, feature
+# unification from the dependent crates hid the gap under
+# `cargo test --workspace` while `cargo test -p flashbrowse-cdp` failed to
+# compile with `cannot find test_support in flashbrowse_cdp`.
+flashbrowse-cdp = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

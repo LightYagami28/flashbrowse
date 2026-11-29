@@ -2,8 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn test_mcp_storage_state_import_export() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -193,8 +192,7 @@ async fn test_mcp_storage_state_import_export() {
 
 #[tokio::test]
 async fn test_mcp_isolated_multi_context_cookies_and_storage() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

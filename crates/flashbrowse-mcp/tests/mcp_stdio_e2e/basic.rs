@@ -2,8 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn test_mcp_stdio_e2e() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -263,8 +262,7 @@ async fn test_mcp_stdio_e2e() {
 
 #[tokio::test]
 async fn test_mcp_delayed_http_popup_and_opener_fallback() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -404,8 +402,7 @@ async fn test_mcp_delayed_http_popup_and_opener_fallback() {
 
 #[tokio::test]
 async fn test_mcp_live_policy_switch_preserves_browser_session() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

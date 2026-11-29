@@ -6,8 +6,7 @@ use flashbrowse_core::{BrowserSession, SessionConfig};
 
 #[tokio::test]
 async fn test_stealth_fingerprint() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -71,8 +70,7 @@ async fn test_stealth_profiles_coherent_and_no_headless_chrome() {
     use std::net::{Shutdown, TcpListener};
     use std::time::Duration;
 
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

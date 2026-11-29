@@ -9,8 +9,7 @@ use flashbrowse_cdp::{
 #[tokio::test]
 async fn test_cdp_connection_and_get_version() {
     // Skip gracefully when Chrome is absent (CI without browser).
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut chrome = flashbrowse_cdp::launch_chrome(LaunchOptions {

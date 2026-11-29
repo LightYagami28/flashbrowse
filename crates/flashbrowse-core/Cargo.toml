@@ -18,6 +18,9 @@ url = { workspace = true }
 
 [dev-dependencies]
 flashbrowse-mcp = { path = "../flashbrowse-mcp" }
+# The `test-support` feature rides on the dev-dependency edge only, so
+# `cargo build --release` never enables it.
+flashbrowse-cdp = { path = "../flashbrowse-cdp", features = ["test-support"] }
 
 [lints]
 workspace = true

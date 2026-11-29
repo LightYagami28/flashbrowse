@@ -63,8 +63,7 @@ fn fixture_html() -> &'static str {
 
 #[tokio::test]
 async fn fixture_page_exposes_actions_and_accepts_interactions() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

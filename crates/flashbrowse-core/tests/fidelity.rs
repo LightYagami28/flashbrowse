@@ -540,8 +540,7 @@ const CASES: &[Case] = &[
 
 #[tokio::test]
 async fn fidelity_across_fixtures() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

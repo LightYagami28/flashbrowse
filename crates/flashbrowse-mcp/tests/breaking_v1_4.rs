@@ -122,8 +122,7 @@ async fn init_mcp() -> (
 
 #[tokio::test]
 async fn torture_50_field_fill_form_and_mid_batch_dom_removal() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -222,8 +221,7 @@ async fn torture_50_field_fill_form_and_mid_batch_dom_removal() {
 
 #[tokio::test]
 async fn torture_popup_storm_x10_open_switch_and_close() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -334,8 +332,7 @@ async fn torture_popup_storm_x10_open_switch_and_close() {
 
 #[tokio::test]
 async fn torture_live_policy_thrash_x30_with_screenshots() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -400,8 +397,7 @@ async fn torture_live_policy_thrash_x30_with_screenshots() {
 
 #[tokio::test]
 async fn torture_deep_shadow_dom_40_clickable_divs_and_4_iframes() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -501,8 +497,7 @@ async fn torture_deep_shadow_dom_40_clickable_divs_and_4_iframes() {
 
 #[tokio::test]
 async fn torture_large_pipe_payload_2000_rows() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

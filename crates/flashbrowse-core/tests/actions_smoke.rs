@@ -5,7 +5,7 @@ use flashbrowse_core::{actions::ScrollDirection, BrowserSession, SessionConfig};
 
 #[test]
 fn browser_operations_work_without_caller_runtime_drivers() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -28,8 +28,7 @@ fn browser_operations_work_without_caller_runtime_drivers() {
 
 #[tokio::test]
 async fn test_open_click_fill_scroll() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

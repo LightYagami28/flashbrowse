@@ -3,8 +3,7 @@ use flashbrowse_core::{BrowserSession, SessionConfig};
 
 #[tokio::test]
 async fn custom_profile_and_external_cdp_attach_preserve_browser_lifecycle() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let profile =

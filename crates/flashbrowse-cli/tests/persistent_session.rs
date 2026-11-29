@@ -18,8 +18,7 @@ impl Drop for SessionGuard {
 
 #[test]
 fn persistent_session_survives_cli_exit_and_accepts_act() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("skipping persistent_session test: no Chrome binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -71,7 +70,7 @@ fn persistent_session_survives_cli_exit_and_accepts_act() {
 
 #[test]
 fn closing_persistent_session_preserves_caller_profile_in_temp() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let bin = env!("CARGO_BIN_EXE_flashbrowse");

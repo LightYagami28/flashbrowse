@@ -15,10 +15,6 @@ use std::time::Instant;
 
 use flashbrowse_core::{actions::ScrollDirection, BrowserSession, SessionConfig};
 
-fn skip_if_no_chrome() -> bool {
-    flashbrowse_cdp::find_chrome(None).is_err()
-}
-
 fn pctl(mut xs: Vec<u128>, p: f64) -> u128 {
     if xs.is_empty() {
         return 0;
@@ -96,8 +92,7 @@ fn stress_compression_50k() {
 
 #[tokio::test]
 async fn stress_sequential_open_x20_and_action_storm() {
-    if skip_if_no_chrome() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut s = BrowserSession::launch(SessionConfig::default())
@@ -157,8 +152,7 @@ async fn stress_sequential_open_x20_and_action_storm() {
 
 #[tokio::test]
 async fn stress_parallel_sessions_x5() {
-    if skip_if_no_chrome() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let t0 = Instant::now();
@@ -249,8 +243,7 @@ async fn open_real_page(url: &str, marker: &str) -> Option<(BrowserSession, Stri
 
 #[tokio::test]
 async fn stress_real_world_tokens() {
-    if skip_if_no_chrome() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     // Real network fetch - skip (not fail) if offline.
@@ -258,13 +251,13 @@ async fn stress_real_world_tokens() {
         .args(["-sI", "-m", "5", "https://example.com"])
         .output();
     if !probe.map(|o| o.status.success()).unwrap_or(false) {
-        println!("SKIP: no network");
+        println!("SKIP (environmental): no network");
         return;
     }
     let mut measured = 0usize;
     for &(url, marker) in REAL_PAGES {
         let Some((s, tree, ms)) = open_real_page(url, marker).await else {
-            println!("SKIP: {url} unreachable or served an interstitial");
+            println!("SKIP (environmental): {url} unreachable or served an interstitial");
             continue;
         };
         let raw = s
@@ -302,7 +295,10 @@ async fn stress_real_world_tokens() {
         s.shutdown().await;
     }
     if measured == 0 {
-        println!("SKIP: 0 of {} real pages measured", REAL_PAGES.len());
+        println!(
+            "SKIP (environmental): 0 of {} real pages measured",
+            REAL_PAGES.len()
+        );
     }
 }
 
@@ -313,8 +309,7 @@ async fn stress_real_world_tokens() {
 /// truncates client-rendered pages.
 #[tokio::test]
 async fn stress_no_truncation_across_repeats() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut session =

@@ -332,8 +332,7 @@ async fn unknown_method_returns_method_not_found() {
 /// (15 s per call) instead of failing fast.
 #[tokio::test]
 async fn failed_navigation_clears_the_action_map() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     use flashbrowse_core::{BrowserSession, SessionConfig};
@@ -562,8 +561,7 @@ fn long_table_row_keeps_edit_ref_on_row_line() {
 
 #[tokio::test]
 async fn iframe_content_appears_in_action_tree_click_and_markdown() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("skipping iframe regression: no Chrome binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut session =
@@ -602,8 +600,7 @@ async fn iframe_content_appears_in_action_tree_click_and_markdown() {
 
 #[tokio::test]
 async fn nested_tree_default_open_shadow_root_and_clickable_div() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut session =
@@ -670,8 +667,7 @@ async fn nested_tree_default_open_shadow_root_and_clickable_div() {
 
 #[tokio::test]
 async fn framework_add_event_listener_and_react_onclick_detection() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut session =

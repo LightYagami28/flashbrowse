@@ -2,8 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn test_mcp_console_network_headers_and_fetch_route_mocking() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

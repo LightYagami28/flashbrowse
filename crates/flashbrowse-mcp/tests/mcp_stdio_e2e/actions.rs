@@ -2,8 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn test_mcp_fill_form_and_partial_failure() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -92,8 +91,7 @@ async fn test_mcp_fill_form_and_partial_failure() {
 
 #[tokio::test]
 async fn test_mcp_navigate_and_wait_for() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -214,8 +212,7 @@ setTimeout(() => {
 
 #[tokio::test]
 async fn test_mcp_rich_inputs_dblclick_rightclick_drag_chords_and_container_scroll() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 
@@ -342,8 +339,7 @@ window.addEventListener('keydown', (e) => {
 
 #[tokio::test]
 async fn test_mcp_emulate_viewport_tz_geo_permissions_element_clip_and_pdf() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
 

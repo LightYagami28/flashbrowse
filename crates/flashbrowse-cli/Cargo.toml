@@ -26,6 +26,10 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 futures-util = { workspace = true }
 
+[dev-dependencies]
+# CI must fail if browser-backed CLI tests silently skip for missing Chrome.
+flashbrowse-cdp = { path = "../flashbrowse-cdp", features = ["test-support"] }
+
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
