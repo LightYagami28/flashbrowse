@@ -142,7 +142,14 @@ baseline.
 ### Corrected-source local verification
 
 The strict workspace test run on 2026-11-29 passed with `256` tests, `0`
-failures, and `1` intentionally ignored CDP documentation example. It used
+failures, and `1` intentionally ignored CDP documentation example. The v1.6.1
+v1.6.1 fixes add `18` tests, for `274` total: the `select` tests assert the
+option's value instead of trusting a success code, the compressor tests lock
+that a duplicate `nodeId` on layout noise no longer drops every action ID, and
+a CLI test locks that `dump --format axtree` is flat and `axtree-nested` is
+indented. The bug shipped because
+`select` had no test at all: its two defects made the action fail with `-32602
+Invalid parameters` on every page, which any test would have caught. It used
 managed Chrome on Linux, with no environment skip lines. Formatting and Clippy
 also passed on the corrected source. Native macOS and Windows CI were not run;
 this local result does not establish those platform results.

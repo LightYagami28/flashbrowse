@@ -1,5 +1,5 @@
 {
-  "measured_at": "2026-11-23T02:08:34.865Z",
+  "measured_at": "2026-11-30T03:09:03.820Z",
   "rows": [
     {
       "fixture": "a11y.html",
@@ -28,6 +28,37 @@
         "e": {
           "chars": 494,
           "body_chars": 494,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "contenteditable.html",
+      "url": "http://127.0.0.1:8099/contenteditable.html",
+      "arms": {
+        "a": {
+          "chars": 132,
+          "body_chars": 57,
+          "actions": 1
+        },
+        "b": {
+          "chars": 144,
+          "body_chars": 69,
+          "actions": 0
+        },
+        "c": {
+          "chars": 354,
+          "body_chars": 279,
+          "actions": 0
+        },
+        "d": {
+          "chars": 276,
+          "body_chars": 201,
+          "actions": 1
+        },
+        "e": {
+          "chars": 71,
+          "body_chars": 71,
           "actions": 0
         }
       }
@@ -68,28 +99,59 @@
       "url": "http://127.0.0.1:8099/frames.html",
       "arms": {
         "a": {
-          "chars": 233,
-          "body_chars": 153,
-          "actions": 0
+          "chars": 285,
+          "body_chars": 205,
+          "actions": 1
         },
         "b": {
-          "chars": 257,
-          "body_chars": 177,
+          "chars": 333,
+          "body_chars": 253,
           "actions": 0
         },
         "c": {
-          "chars": 555,
-          "body_chars": 475,
+          "chars": 814,
+          "body_chars": 734,
           "actions": 0
         },
         "d": {
-          "chars": 477,
-          "body_chars": 397,
-          "actions": 0
+          "chars": 652,
+          "body_chars": 572,
+          "actions": 1
         },
         "e": {
           "chars": 129,
           "body_chars": 129,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "heavy-table.html",
+      "url": "http://127.0.0.1:8099/heavy-table.html",
+      "arms": {
+        "a": {
+          "chars": 4928,
+          "body_chars": 4861,
+          "actions": 0
+        },
+        "b": {
+          "chars": 6950,
+          "body_chars": 6883,
+          "actions": 0
+        },
+        "c": {
+          "chars": 57374,
+          "body_chars": 57307,
+          "actions": 0
+        },
+        "d": {
+          "chars": 29968,
+          "body_chars": 29901,
+          "actions": 0
+        },
+        "e": {
+          "chars": 17753,
+          "body_chars": 17753,
           "actions": 0
         }
       }
@@ -126,6 +188,130 @@
       }
     },
     {
+      "fixture": "lazy-tabs.html",
+      "url": "http://127.0.0.1:8099/lazy-tabs.html",
+      "arms": {
+        "a": {
+          "chars": 145,
+          "body_chars": 82,
+          "actions": 2
+        },
+        "b": {
+          "chars": 169,
+          "body_chars": 106,
+          "actions": 0
+        },
+        "c": {
+          "chars": 368,
+          "body_chars": 305,
+          "actions": 0
+        },
+        "d": {
+          "chars": 278,
+          "body_chars": 215,
+          "actions": 2
+        },
+        "e": {
+          "chars": 79,
+          "body_chars": 79,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "many-buttons.html",
+      "url": "http://127.0.0.1:8099/many-buttons.html",
+      "arms": {
+        "a": {
+          "chars": 1446,
+          "body_chars": 1377,
+          "actions": 60
+        },
+        "b": {
+          "chars": 1818,
+          "body_chars": 1749,
+          "actions": 0
+        },
+        "c": {
+          "chars": 5518,
+          "body_chars": 5449,
+          "actions": 0
+        },
+        "d": {
+          "chars": 4030,
+          "body_chars": 3961,
+          "actions": 60
+        },
+        "e": {
+          "chars": 1145,
+          "body_chars": 1145,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "modal-dialog.html",
+      "url": "http://127.0.0.1:8099/modal-dialog.html",
+      "arms": {
+        "a": {
+          "chars": 101,
+          "body_chars": 39,
+          "actions": 1
+        },
+        "b": {
+          "chars": 107,
+          "body_chars": 45,
+          "actions": 0
+        },
+        "c": {
+          "chars": 199,
+          "body_chars": 137,
+          "actions": 0
+        },
+        "d": {
+          "chars": 169,
+          "body_chars": 107,
+          "actions": 1
+        },
+        "e": {
+          "chars": 34,
+          "body_chars": 34,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "nested-depth.html",
+      "url": "http://127.0.0.1:8099/nested-depth.html",
+      "arms": {
+        "a": {
+          "chars": 99,
+          "body_chars": 36,
+          "actions": 0
+        },
+        "b": {
+          "chars": 107,
+          "body_chars": 44,
+          "actions": 0
+        },
+        "c": {
+          "chars": 175,
+          "body_chars": 112,
+          "actions": 0
+        },
+        "d": {
+          "chars": 151,
+          "body_chars": 88,
+          "actions": 0
+        },
+        "e": {
+          "chars": 23,
+          "body_chars": 23,
+          "actions": 0
+        }
+      }
+    },
+    {
       "fixture": "shadow.html",
       "url": "http://127.0.0.1:8099/shadow.html",
       "arms": {
@@ -140,18 +326,18 @@
           "actions": 0
         },
         "c": {
-          "chars": 846,
-          "body_chars": 762,
+          "chars": 862,
+          "body_chars": 778,
           "actions": 0
         },
         "d": {
-          "chars": 708,
-          "body_chars": 624,
+          "chars": 718,
+          "body_chars": 634,
           "actions": 1
         },
         "e": {
-          "chars": 196,
-          "body_chars": 196,
+          "chars": 208,
+          "body_chars": 208,
           "actions": 0
         }
       }

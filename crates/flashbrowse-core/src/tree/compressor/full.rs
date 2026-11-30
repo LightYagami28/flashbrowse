@@ -10,11 +10,14 @@ pub(super) fn compress_full(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap) 
     let mut role_of: HashMap<&str, String> = HashMap::with_capacity(nodes.len());
     let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut index: HashMap<&str, &AXNode> = HashMap::with_capacity(nodes.len());
+    // Full mode renders every non-ignored node including `InlineTextBox`, so it
+    // passes `prune: false` and keeps bailing on any visible-node duplicate.
+    if has_ownership_breaking_duplicate(nodes, false) {
+        return render_unlinked_nodes(nodes);
+    }
     for n in nodes {
         role_of.insert(n.node_id.as_str(), ax_role(n));
-        if index.insert(n.node_id.as_str(), n).is_some() {
-            return render_unlinked_nodes(nodes);
-        }
+        index.insert(n.node_id.as_str(), n);
         for child in &n.child_ids {
             parent_of.insert(child.as_str(), n.node_id.as_str());
             children_of

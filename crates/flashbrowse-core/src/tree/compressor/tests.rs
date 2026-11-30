@@ -1,6 +1,6 @@
 use flashbrowse_cdp::protocol::accessibility::{AXNode, AXProperty, AXValue};
 
-use super::compress;
+use super::{compress, compress_with_options, CompressOptions};
 
 fn val(s: &str) -> AXValue {
     AXValue {
@@ -51,6 +51,102 @@ fn cyclic_or_duplicate_links_preserve_non_ignored_text() {
     let (out, actions) = compress(&input);
     assert_eq!(out.len(), 2);
     assert!(actions.is_empty());
+}
+
+/// A duplicate `nodeId` on layout noise must not drop every action ID.
+///
+/// Chromium repeats `nodeId` values for `InlineTextBox` nodes, which carry no
+/// `backendDOMNodeId`, no children, and are dropped by the pruned renderer
+/// anyway. The old check treated any repeat as a corrupt tree and fell back to
+/// `render_unlinked_nodes`, which emits no action IDs at all, so a real page
+/// (`the-internet.herokuapp.com/dropdown`) rendered with zero numbered
+/// elements and `browser_act` could not run. This locks the narrow behaviour:
+/// duplicates among nodes that cannot render are tolerated.
+#[test]
+fn duplicate_inlinetextbox_ids_do_not_discard_action_ids() {
+    let button = node("1", "button", "Press", Some(7));
+    // Two InlineTextBox nodes sharing one id, exactly as Chromium sends them.
+    let noise_a = node("2", "inlinetextbox", "Press", None);
+    let noise_b = node("2", "inlinetextbox", "Press", None);
+    let (out, actions) = compress(&[button, noise_a, noise_b]);
+
+    assert!(
+        !actions.is_empty(),
+        "the actionable button must still receive an action id"
+    );
+    assert_eq!(
+        out.iter()
+            .filter(|n| n.action_id.is_some())
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Press"],
+        "only the button is actionable; InlineTextBox never renders"
+    );
+    assert!(
+        out.iter().all(|n| n.role != "inlinetextbox"),
+        "InlineTextBox is layout noise and must not render"
+    );
+}
+
+/// A duplicate id between two nodes that CAN render is still fatal.
+///
+/// This is the guard that the fix is narrow. Two buttons sharing an id make
+/// ownership genuinely ambiguous, so the tree must still fall back rather than
+/// guess which node an id would address.
+#[test]
+fn duplicate_ids_between_rendering_nodes_still_fall_back() {
+    let a = node("1", "button", "First", Some(3));
+    let b = node("1", "button", "Second", Some(4));
+    let (out, actions) = compress(&[a, b]);
+    assert_eq!(out.len(), 2);
+    assert!(
+        actions.is_empty(),
+        "an ambiguous duplicate must not invent action ids"
+    );
+}
+
+/// Full mode renders `InlineTextBox`, so a duplicate there IS fatal.
+///
+/// The tolerance is intentionally scoped to pruned mode, where `InlineTextBox`
+/// is dropped unconditionally. `--no-prune` emits every non-ignored node, so
+/// two of them sharing an id make output ownership ambiguous and the fallback
+/// must still apply. This is the guard that the fix did not widen the tolerance
+/// beyond the mode where it is safe.
+#[test]
+fn full_mode_still_bails_on_duplicate_inlinetextbox() {
+    let button = node("1", "button", "Press", Some(7));
+    let noise_a = node("2", "inlinetextbox", "Press", None);
+    let noise_b = node("2", "inlinetextbox", "Press", None);
+    let input = vec![button, noise_a, noise_b];
+
+    let (_, pruned_actions) = compress_with_options(&input, CompressOptions { prune: true });
+    assert!(
+        !pruned_actions.is_empty(),
+        "pruned mode drops InlineTextBox, so the duplicate is harmless"
+    );
+
+    let (_, full_actions) = compress_with_options(&input, CompressOptions { prune: false });
+    assert!(
+        full_actions.is_empty(),
+        "full mode renders InlineTextBox, so the duplicate must still bail"
+    );
+}
+
+/// A duplicate id where only one side is ignored is still fatal.
+///
+/// An `ignored` node is not rendered, but a visible node sharing its id means
+/// the parent/child links cannot be trusted, so the fallback still applies.
+#[test]
+fn duplicate_id_with_a_visible_node_still_falls_back() {
+    let visible = node("1", "button", "Press", Some(3));
+    let mut hidden = node("1", "generic", "X", None);
+    hidden.ignored = true;
+    let (out, actions) = compress(&[visible, hidden]);
+    assert_eq!(out.len(), 1);
+    assert!(
+        actions.is_empty(),
+        "a collision with a rendered node must still bail"
+    );
 }
 
 #[test]

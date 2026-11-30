@@ -1,86 +1,94 @@
 {
-  "generatedAt": "2026-11-23T02:09:03.628Z",
+  "generatedAt": "2026-11-30T02:58:30.531Z",
   "binary": "./target/release/flashbrowse",
   "pages": [
     {
       "url": "http://127.0.0.1:8099/index.html",
       "ok": true,
-      "ms": 1667,
+      "ms": 862,
       "staticTexts": 35,
       "missing": [],
       "rawBytes": 77127,
-      "treeBytes": 4713,
-      "reduction": 0.9388929946711269
+      "treeBytes": 5272,
+      "treeSha256": "6e0bd50df6e420aef7918ca81730a4c376f04eedc61f122c3bf04b00499cdf36",
+      "reduction": 0.9316452085521283
     },
     {
       "url": "http://127.0.0.1:8099/forms.html",
       "ok": true,
-      "ms": 3428,
+      "ms": 862,
       "staticTexts": 7,
       "missing": [],
       "rawBytes": 18552,
-      "treeBytes": 661,
-      "reduction": 0.964370418283743
+      "treeBytes": 858,
+      "treeSha256": "59dee6205dfc239ddd6c1ffe608c6b9eceb3d549a59bd5ec97d942ded3c6233d",
+      "reduction": 0.953751617076326
     },
     {
       "url": "http://127.0.0.1:8099/table.html",
       "ok": true,
-      "ms": 1558,
+      "ms": 970,
       "staticTexts": 1,
       "missing": [],
       "rawBytes": 123979,
-      "treeBytes": 1573,
-      "reduction": 0.9873123674170625
+      "treeBytes": 2134,
+      "treeSha256": "0d9105d9c5e66bd5309adb491a52b6600ae05c69894241d90b01044135bd6439",
+      "reduction": 0.9827874075448262
     },
     {
       "url": "http://127.0.0.1:8099/a11y.html",
       "ok": true,
-      "ms": 3346,
+      "ms": 831,
       "staticTexts": 0,
       "missing": [],
       "rawBytes": 13846,
-      "treeBytes": 459,
-      "reduction": 0.966849631662574
+      "treeBytes": 550,
+      "treeSha256": "ed71a824fb53e5de264b21249508849a948749f8477a3c1bee66bc7bf5b2fa16",
+      "reduction": 0.960277336414849
     },
     {
       "url": "http://127.0.0.1:8099/unicode.html",
       "ok": true,
-      "ms": 3513,
+      "ms": 881,
       "staticTexts": 3,
       "missing": [],
       "rawBytes": 6495,
-      "treeBytes": 609,
-      "reduction": 0.9062355658198614
+      "treeBytes": 644,
+      "treeSha256": "d684d3505f45b897368cb1a1c2e8221fb9be9cae407ecae39f378e4cab254cbd",
+      "reduction": 0.900846805234796
     },
     {
       "url": "http://127.0.0.1:8099/shadow.html",
       "ok": true,
-      "ms": 3642,
+      "ms": 1735,
       "staticTexts": 3,
       "missing": [],
-      "rawBytes": 4941,
-      "treeBytes": 293,
-      "reduction": 0.9407002631046347
+      "rawBytes": 5152,
+      "treeBytes": 326,
+      "treeSha256": "f33253f779d524096a967c2aa3fbb385d5cde567f1ac878f2958d0496464ecb9",
+      "reduction": 0.9367236024844721
     },
     {
       "url": "http://127.0.0.1:8099/frames.html",
       "ok": true,
-      "ms": 3506,
-      "staticTexts": 2,
+      "ms": 1717,
+      "staticTexts": 3,
       "missing": [],
-      "rawBytes": 3376,
-      "treeBytes": 233,
-      "reduction": 0.9309834123222749
+      "rawBytes": 5790,
+      "treeBytes": 332,
+      "treeSha256": "a80371d62633ba14f6e077f44c686642eb805babdbbb899d6b6962705035164a",
+      "reduction": 0.9426597582037997
     },
     {
       "url": "http://127.0.0.1:8099/spatial.html",
       "ok": true,
-      "ms": 3812,
+      "ms": 857,
       "staticTexts": 6,
       "missing": [],
       "rawBytes": 6882,
-      "treeBytes": 321,
-      "reduction": 0.9533565823888405
+      "treeBytes": 376,
+      "treeSha256": "8324de095646d82cc217294aff59d9f0c80880f6f61d2acd4edac1dbc4c35068",
+      "reduction": 0.945364719558268
     }
   ],
   "summary": {

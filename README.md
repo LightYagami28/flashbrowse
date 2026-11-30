@@ -241,8 +241,9 @@ Working plan, not a release promise.
   production backend until tree and action behavior has passing coverage.
 - **Candidates to pull forward (higher user value than Firefox):** set-of-marks
   screenshots (`browser_screenshot --marks`) so vision models can act, and
-  `select` support for framework comboboxes that are not native `<select>`.
-  These close documented limitations and are smaller than the BiDi driver.
+  `select` support for framework comboboxes that are not native `<select>`
+  (native `<select>` works as of 1.6.1). These close documented limitations and
+  are smaller than the BiDi driver.
 - **Recovery and performance gates:** extend fault-injection and context
   cleanup coverage. Keep sequential p95 comparisons reproducible before
   changing shared session or transport behavior.
@@ -326,6 +327,19 @@ strict run used managed Chrome on Linux and had no environment skip lines.
 Formatting and Clippy also passed. This local test result does not establish
 native macOS and Windows CI results; the corrected-source soak is recorded
 separately above.
+
+The v1.6.1 fixes add 18 tests. For `select`: 5 core, 2 MCP end-to-end, 1 CLI
+end-to-end, 4 CDP argument-shape tests in
+`flashbrowse-cdp/src/protocol/runtime.rs`, and 1 wire-name spec lock in
+`flashbrowse-cdp/src/protocol/wire_names.rs` that asserts the
+`Runtime.callFunctionOn` `arguments` list holds `CallArgument` objects. For the
+duplicate-`nodeId` fix: 4 compressor tests, one of which is the guard that a
+duplicate between nodes that can render still falls back. For the flat/nested
+`dump` fix: 1 CLI test. The workspace suite now stands at 274 tests, still with
+0 failures and 0 dependency skips under `FLASHBROWSE_REQUIRE_TEST_DEPS=1`. The
+`select` tests assert the value the action reports, or read the option's value
+back from the page, because a successful exit code is not proof the option
+changed; every new test fails against the code it fixes.
 
 Details, methods, limitations, and soak records are in the
 [benchmark report](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/benchmarks.md).

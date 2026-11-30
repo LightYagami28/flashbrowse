@@ -4,6 +4,55 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-11-30
+
+### Fixed
+- `browser_act` with `action: "select"` works. It failed on every page in
+  1.6.0 with `CDP error: CDP protocol error for Runtime.callFunctionOn: code
+  -32602: Invalid parameters`. Two independent defects were responsible.
+  `Runtime.callFunctionOn` sent its `arguments` as bare JSON values; Chrome
+  requires a `CallArgument` object per argument, so it rejected the call. The
+  match text was then JSON-encoded and wrapped again, so the page received the
+  literal `"France"` including quotes and matched no option. Selecting by
+  visible text or by option value now sets the value and dispatches `change`
+  and `input`, as documented. An unmatched option leaves the selection
+  unchanged; the outcome is only reported on the stderr log, not to the caller,
+  so an agent cannot tell a no-match from a successful action except by
+  re-reading the element.
+- Evaluation tooling: the `shadow-button` pilot task asserted shadow DOM text
+  through `document.body.innerText`, which cannot see into a shadow root, so no
+  agent could ever pass it. The fixture now mirrors the shadow button's click
+  into the light DOM and the task asserts that outcome. This changes the
+  measured task from "the text exists" to "the button was found and clicked".
+- A page whose accessibility tree repeats a `nodeId` no longer loses every
+  action ID. Chromium reuses `nodeId` values for `InlineTextBox` layout noise,
+  which has no `backendDOMNodeId`, no children, and is dropped by the pruned
+  renderer whatever its parent. The compressor treated any repeat as a corrupt
+  tree and fell back to a renderer that emits no action IDs at all, so ordinary
+  pages (`the-internet.herokuapp.com/dropdown` and `/checkboxes`) produced a
+  tree with zero numbered elements and `browser_act` could not run, with only a
+  stderr warning to explain it. A duplicate is now fatal only when a colliding
+  node can reach the output, so a genuinely ambiguous tree still falls back and
+  no text is dropped either way.
+- `dump --format axtree` is the flat list again, as the help text says. It had
+  been short-circuited to the session's nested rendering, so `axtree` and
+  `axtree-nested` returned byte-identical payloads and the eval's flat and
+  nested observation arms compared the same thing.
+
+- Test flake: `pipe_reader_eof_cancels_a_writer_blocked_inside_io` asserted the
+  blocked writer had been dropped the instant the call failed, but the writer is
+  torn down by a separate task, so the assertion raced that task's scheduling
+  and failed roughly once in twenty runs under load, which could redden CI on an
+  unrelated change. It now waits for the drop, as the sibling test already did.
+
+### Changed
+- `EVAL.md`: the fidelity table and the arm-size table were stale against the
+  current code (both artifacts were written 2026-11-23, before the current
+  fixtures and the compressor changes in `871c4f6` and `442d4b0`; the arm sizes
+  also predated the flat/nested fix above). Both are re-measured, and
+  `eval/results/fidelity-report.json` and `eval/results/arm-sizes.json` are
+  regenerated.
+
 ## [1.6.0] - 2026-11-29
 
 ### Added

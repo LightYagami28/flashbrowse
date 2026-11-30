@@ -391,6 +391,10 @@ impl BrowserSession {
     /// Implemented via `DOM.resolveNode` + `Runtime.callFunctionOn` so the
     /// native dropdown popup is never opened (opening it would swallow
     /// subsequent input events and leave the tree in `expanded` state).
+    ///
+    /// The match text goes to the page as a plain JSON string. It must not be
+    /// pre-encoded: `serde_json::to_string` + re-wrapping delivered the literal
+    /// quotes, so `want` was `"France"` with quotes and no option matched.
     pub async fn select(&mut self, action_id: u32, text: &str) -> Result<String, CoreError> {
         let backend = *self
             .action_map
@@ -402,13 +406,12 @@ impl BrowserSession {
             .object
             .object_id
             .ok_or(CoreError::NoBackendId(action_id))?;
-        let needle = serde_json::to_string(text)?;
         let resp = runtime::call_function_on(
                 &self.client,
                 &dom_sid,
                 &object_id,
                 "function(want) { if (!this || this.tagName !== 'SELECT') return 'not-a-select'; for (const o of this.options) { if (o.text.trim() === want.trim() || o.value === want) { this.value = o.value; this.dispatchEvent(new Event('change', { bubbles: true })); this.dispatchEvent(new Event('input', { bubbles: true })); return 'ok:' + o.value; } } return 'no-match'; }",
-                vec![serde_json::json!(needle)],
+                vec![Value::String(text.to_string())],
             )
             .await?;
         let outcome = resp

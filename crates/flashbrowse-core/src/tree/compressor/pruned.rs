@@ -10,11 +10,15 @@ pub(super) fn compress_pruned(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap
     let mut role_of: HashMap<&str, String> = HashMap::with_capacity(nodes.len());
     let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut index: HashMap<&str, &AXNode> = HashMap::with_capacity(nodes.len());
+    // A duplicate `nodeId` only breaks ownership when a colliding node can
+    // reach the output. Chromium repeats ids for `InlineTextBox` layout noise,
+    // which is dropped unconditionally; bailing on that wiped every action ID.
+    if has_ownership_breaking_duplicate(nodes, true) {
+        return render_unlinked_nodes(nodes);
+    }
     for n in nodes {
         role_of.insert(n.node_id.as_str(), ax_role(n));
-        if index.insert(n.node_id.as_str(), n).is_some() {
-            return render_unlinked_nodes(nodes);
-        }
+        index.insert(n.node_id.as_str(), n);
         for child in &n.child_ids {
             parent_of.insert(child.as_str(), n.node_id.as_str());
             children_of

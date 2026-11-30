@@ -297,7 +297,21 @@ async fn pipe_reader_eof_cancels_a_writer_blocked_inside_io() {
         .expect("reader EOF should cancel blocked writer I/O")
         .expect("pending send task should finish");
     assert!(matches!(result, Err(CdpError::Disconnected { .. })));
-    assert!(dropped.load(Ordering::SeqCst));
+
+    // The reader notices EOF and fails the pending call, but the blocked
+    // writer is torn down by a *separate* task once the stop flag is set, so
+    // `dropped` is not set the instant the call returns. Wait for it, as the
+    // sibling `pipe_reader_eof_stops_the_writer_task` test does. Asserting
+    // immediately raced the writer task's next scheduling and flaked under
+    // load.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !dropped.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the blocked pipe writer is dropped once the reader hits EOF");
+
     client.shutdown();
 }
 

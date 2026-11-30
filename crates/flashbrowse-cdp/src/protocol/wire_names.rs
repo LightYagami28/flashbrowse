@@ -226,7 +226,7 @@ fn remaining_param_structs_match_the_cdp_spec() {
         &runtime::CallFunctionOnParams {
             function_declaration: "() => 1".to_string(),
             object_id: "obj".to_string(),
-            arguments: Some(vec![]),
+            arguments: Some(vec![runtime::CallArgument::value("France")]),
             return_by_value: Some(true),
             await_promise: Some(true),
         },
@@ -237,5 +237,41 @@ fn remaining_param_structs_match_the_cdp_spec() {
             "returnByValue",
             "awaitPromise",
         ],
+    );
+}
+
+/// `Runtime.callFunctionOn.arguments` is a list of `CallArgument` objects.
+///
+/// The key lock above only proves the top-level name `arguments`. CDP also
+/// requires each list element to be a map carrying the value under `value`;
+/// sending a bare value made Chrome reject the call with `-32602 Invalid
+/// parameters (CBOR: map start expected)`, which broke
+/// `browser_act {action: "select"}` in 1.6.0. This asserts the nested shape
+/// against the CDP spec, alongside the other parameter names.
+#[test]
+fn call_function_on_arguments_are_call_argument_objects_on_the_wire() {
+    let params = runtime::CallFunctionOnParams {
+        function_declaration: "function(want) {}".to_string(),
+        object_id: "obj".to_string(),
+        arguments: Some(vec![runtime::CallArgument::value("France")]),
+        return_by_value: Some(true),
+        await_promise: Some(false),
+    };
+    let json = serde_json::to_value(&params).expect("serialize");
+    assert_eq!(
+        json["arguments"],
+        serde_json::json!([{ "value": "France" }]),
+        "each argument must be a CallArgument map, not a bare value"
+    );
+    // The `CallArgument` field names are camelCase on the wire.
+    let with_all = runtime::CallArgument {
+        value: None,
+        unserializable_value: Some("NaN".to_string()),
+        object_id: Some("obj".to_string()),
+    };
+    assert_keys(
+        "CallArgument",
+        &with_all,
+        &["unserializableValue", "objectId"],
     );
 }

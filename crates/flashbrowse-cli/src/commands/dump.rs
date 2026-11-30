@@ -51,11 +51,15 @@ pub async fn run(
         };
         let out = match format.as_str() {
             "markdown" => session.extract_markdown().await?,
-            "axtree" if !no_prune => session.last_tree().to_string(),
             "fidelity" => serde_json::to_string(&serde_json::json!({
                 "raw_nodes": fidelity_raw,
                 "tree": opened_tree,
             }))?,
+            // `axtree` is the flat list and `axtree-nested` is indented, as the
+            // help says. Do not short-circuit `axtree` to `last_tree()`: that
+            // returns the session's nested rendering, so the two formats came
+            // out byte-identical and the eval's flat/nested arms compared the
+            // same payload.
             "axtree" | "axtree-nested" => {
                 let raw = session.raw_ax_nodes().await?;
                 let opts = CompressOptions { prune: !no_prune };

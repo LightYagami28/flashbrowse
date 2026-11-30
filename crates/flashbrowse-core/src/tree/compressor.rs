@@ -656,6 +656,35 @@ fn forest_depths<'a>(
     Some(depths)
 }
 
+/// Roles the pruned renderer drops unconditionally, in every context.
+fn role_never_rendered_when_pruned(role: &str) -> bool {
+    role == "inlinetextbox"
+}
+
+/// Whether a duplicate `nodeId` can make tree ownership ambiguous.
+///
+/// Chromium reuses `nodeId` values for layout noise such as `InlineTextBox`:
+/// no `backendDOMNodeId`, no children, and dropped by the pruned renderer
+/// whatever its parent. Treating such a repeat as a corrupt link discarded the
+/// entire tree's action IDs, which silently disabled `browser_act` on ordinary
+/// pages while the raw text still looked fine.
+///
+/// A duplicate is only fatal when at least one colliding node can reach the
+/// output, so a genuinely ambiguous tree still falls back as before.
+fn has_ownership_breaking_duplicate(nodes: &[AXNode], prune: bool) -> bool {
+    let mut rendered_seen: HashMap<&str, bool> = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        let rendered = !node.ignored && !(prune && role_never_rendered_when_pruned(&ax_role(node)));
+        if let Some(&previous_rendered) = rendered_seen.get(node.node_id.as_str()) {
+            if previous_rendered || rendered {
+                return true;
+            }
+        }
+        rendered_seen.insert(node.node_id.as_str(), rendered);
+    }
+    false
+}
+
 /// Preserve the original text when invalid links make AX ownership ambiguous.
 fn render_unlinked_nodes(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap) {
     tracing::warn!("invalid accessibility tree links; preserving nodes in input order");
