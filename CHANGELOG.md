@@ -44,6 +44,15 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
   torn down by a separate task, so the assertion raced that task's scheduling
   and failed roughly once in twenty runs under load, which could redden CI on an
   unrelated change. It now waits for the drop, as the sibling test already did.
+- Test calibration: `minimal_page_settles_quickly` and
+  `sparse_complete_ax_tree_does_not_hit_settle_deadline` bounded settle time at
+  3 seconds, but the settle loop's own `commit_fallback` is 3000 ms. On a loaded
+  runner where no `Page.lifecycleEvent` arrived within that window, the designed
+  fallback engaged, added the small-tree quiet window, and the open took ~4.3 s
+  with a correct tree, which failed the tests (seen on Windows CI). Both now
+  assert the settle outcome (`exit_reason == "settled"`, the guard against the
+  15 s stall these tests exist for) plus a generous wall-clock backstop, so a
+  real stall still fails but a slow runner does not.
 
 ### Changed
 - `EVAL.md`: the fidelity table and the arm-size table were stale against the

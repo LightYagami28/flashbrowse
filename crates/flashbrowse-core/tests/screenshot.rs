@@ -414,9 +414,29 @@ async fn minimal_page_settles_quickly() {
     let elapsed = started.elapsed();
 
     assert!(!tree.is_empty(), "the tree must not be empty");
+
+    // The regression this guards is a 15 s stall: the loop once required
+    // `nodes.len() >= 3`, so a one heading page never satisfied the exit
+    // condition and every open waited out the whole settle deadline. Assert
+    // that directly, via the settle outcome, rather than a wall clock bound.
+    //
+    // A `< 3 s` bound collided with the loop's own 3000 ms `commit_fallback`:
+    // when the runner was slow enough that no `Page.lifecycleEvent` arrived
+    // within 3 s (seen on a loaded Windows CI box), the designed fallback
+    // engaged, added the small-tree quiet window, and the open took ~4.3 s
+    // with a correct tree. That is the safety net working, not a failure. The
+    // backstop below is generous on purpose; a real stall still fails it.
+    assert_eq!(
+        session
+            .last_settle()
+            .map(|settle| settle.exit_reason.as_str()),
+        Some("settled"),
+        "a minimal page must settle from a stable AX snapshot, not the deadline \
+         (took {elapsed:?})"
+    );
     assert!(
-        elapsed < std::time::Duration::from_secs(3),
-        "a minimal page took {elapsed:?} to settle - shadow acceptance did not converge"
+        elapsed < std::time::Duration::from_secs(10),
+        "a minimal page took {elapsed:?} to settle, far past the expected ~0.5 s"
     );
     session.shutdown().await;
 }
@@ -441,16 +461,20 @@ async fn sparse_complete_ax_tree_does_not_hit_settle_deadline() {
         tree.contains("deep-leaf-token"),
         "the only page text must survive"
     );
-    assert!(
-        elapsed < std::time::Duration::from_secs(3),
-        "a complete sparse AX tree took {elapsed:?} to settle"
-    );
+    // `exit_reason` is the real guard (a stall would report `deadline`); the
+    // wall-clock backstop is generous so a slow runner hitting the loop's own
+    // 3000 ms `commit_fallback` does not fail a correct open.
     assert_eq!(
         session
             .last_settle()
             .map(|settle| settle.exit_reason.as_str()),
         Some("settled"),
-        "the open must settle from a stable AX snapshot, not the deadline"
+        "the open must settle from a stable AX snapshot, not the deadline \
+         (took {elapsed:?})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "a complete sparse AX tree took {elapsed:?} to settle"
     );
     session.shutdown().await;
 }
