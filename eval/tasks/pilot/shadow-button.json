@@ -1,9 +1,9 @@
 {
   "id": "shadow-button",
   "fixture": "shadow.html",
-  "goal": "Find the shadow DOM button labeled Shadow button.",
+  "goal": "Find the button labeled Shadow button inside the shadow DOM host and click it.",
   "success": [
-    { "kind": "dom_text", "selector": "body", "includes": "Shadow button" }
+    { "kind": "dom_text", "selector": "#mirror", "equals": "shadow-clicked" }
   ],
   "max_turns": 6
 }

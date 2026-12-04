@@ -1,0 +1,33 @@
+{
+  "generatedAt": "2026-11-28T17:09:08.198Z",
+  "binary": "./target/release/flashbrowse",
+  "pages": [
+    {
+      "url": "http://127.0.0.1:8099/",
+      "ok": true,
+      "ms": 795,
+      "staticTexts": 35,
+      "missing": [],
+      "rawBytes": 77117,
+      "treeBytes": 5262,
+      "treeSha256": "7f95ab2e59e9c915658aa05114c7a46320770f36d9f8575d40e601d98886269c",
+      "reduction": 0.9317660178689524
+    },
+    {
+      "url": "https://example.com",
+      "ok": true,
+      "ms": 1704,
+      "staticTexts": 6,
+      "missing": [],
+      "rawBytes": 11752,
+      "treeBytes": 1128,
+      "treeSha256": "e1ca5d412f16e50202f0f8050f98ffd1b7792814409f9558cd675f5b9045c6c3",
+      "reduction": 0.9040163376446563
+    }
+  ],
+  "summary": {
+    "pages": 2,
+    "failed": 0,
+    "missing": 0
+  }
+}

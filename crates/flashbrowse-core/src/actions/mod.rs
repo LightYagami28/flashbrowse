@@ -1,12 +1,12 @@
-//! Action executors (`click`, `fill`, `scroll`).
-//! `select` (combobox/dropdown) sets the option value via
-//! `DOM.resolveNode` + `Runtime.callFunctionOn` (no native popup).
+//! Action executors (`click`, `fill`, `scroll`, `keys`).
+//!
+//! `select` lives in `session::select` because it spans both engines and needs
+//! the session's action map, frame offsets, and real input.
 
 pub mod click;
 pub mod fill;
 pub mod keys;
 pub mod scroll;
-pub mod select;
 
 pub use click::box_center;
 pub use scroll::ScrollDirection;

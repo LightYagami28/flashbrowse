@@ -121,5 +121,9 @@
     "dryRun": false,
     "model": "nvidia/nemotron-3.5-super-vl:free",
     "maxTurns": 8
+  },
+  "validity": {
+    "status": "withdrawn",
+    "reason": "Withdrawn: observations came from a separate CLI dump process while actions ran in a live MCP session. The dump action IDs were not guaranteed to match the live MCP ActionMap, so task scores are ungrounded."
   }
 }

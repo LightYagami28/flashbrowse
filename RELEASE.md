@@ -2,35 +2,100 @@
 
 ## Pre-flight
 - [ ] `git status` clean, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (incl. stress)
-- [ ] `node scripts/soak.mjs --minutes 120 --url <url> --out soak-report.json` (1-2 h soak, machine idle, results attached to the release notes)
-- [ ] `node scripts/soak.mjs --minutes 5 ...` smoke (the same harness CI runs)
-- [ ] Re-run the sequential benchmark on an idle machine and update the numbers in `README.md`
+- [ ] `cargo build --release --workspace` to verify the optimized release
+      profile and panic-unwind requirement.
+- [ ] Compute and record the final binary's SHA-256. Use that same binary for
+      both engine soaks and keep the reports with the release evidence.
+- [ ] Run a 30-minute sequential Chrome soak on an idle machine:
+      `FLASHBROWSE_ENGINE=chrome node scripts/soak.mjs --minutes 30 --suite v15 --screenshot 5 --interval 250 --bin target/release/flashbrowse --out eval/results/soak-vX.Y.Z-chrome.json`.
+- [ ] Run a separate 30-minute sequential Firefox soak with Firefox 161.0 (or
+      record the exact compatible version used):
+      `FLASHBROWSE_ENGINE=firefox FIREFOX_PATH=/path/to/firefox node scripts/soak.mjs --minutes 30 --suite v15 --screenshot 5 --interval 250 --bin target/release/flashbrowse --out eval/results/soak-vX.Y.Z-firefox.json`.
+- [ ] Check each report's recorded engine, suite, browser version, binary
+      SHA-256, host and load averages, error rate, drift, and memory gate. The
+      browser process count is report-only and does not fail the soak;
+      separately inspect for orphaned managed browser processes.
+- [ ] Run the 5-minute CI soak smoke. CI does not set `FLASHBROWSE_ENGINE`, so
+      that smoke is Chrome-only; the Firefox soak has to be run by hand from
+      the step above. A soak measures repeated tool behavior on the fixture
+      suite; it does not establish live-site accuracy or full feature parity.
+- [ ] Update README benchmark claims only when the supporting per-engine
+      reports and host/browser details are retained.
 - [ ] Bump `workspace.package.version` in `Cargo.toml` and `CHANGELOG.md` with date + highlights
+- [ ] Confirm the `## [X.Y.Z]` section of `CHANGELOG.md` is not empty:
+      `release.yml` extracts that section as the release body and fails the
+      publish job when the body is empty (`test -s RELEASE_BODY.md`).
 - [ ] One clean-VM smoke: `curl -fsSL .../install.sh | sh` → `flashbrowse setup` → `flashbrowse open https://example.com` → `flashbrowse mcp` ping
 - [ ] `flashbrowse doctor` passes on the clean VM
 
-## Tag + publish (GitHub Actions)
-- [ ] `git tag vX.Y.Z && git push origin main --tags` ← `release.yml` builds 5 targets and publishes
+## Push, verify, then tag
+- [ ] Push the release commit to `main` and wait for Linux, Windows, and macOS
+      CI test jobs and the release-build matrix to pass. There is no separate
+      Firefox BiDi job: `ci.yml` sets `FLASHBROWSE_REQUIRE_FIREFOX=1` on every
+      `build-test` matrix leg and provisions Firefox 161.0 there, so review the
+      Firefox results inside the `build + test (<os>)` jobs on Windows and macOS
+      before tagging. The
+      five-target `release.yml` workflow runs only after a version tag is pushed.
+- [ ] Confirm `vX.Y.Z` matches `workspace.package.version` and the `CHANGELOG.md` heading.
+- [ ] Record the verified `main` commit SHA. Create the tag at that SHA (`git tag vX.Y.Z <verified-sha>`) and check that `git rev-parse 'vX.Y.Z^{commit}'` returns the same SHA.
+- [ ] Maintainer reviews the platform results and confirms the release tag.
+- [ ] `git push origin vX.Y.Z` starts `release.yml`; confirm all five artifact builds pass and the release is published.
 
 ## CI browser provisioning
-`ci.yml` provisions the managed Chrome-for-Testing itself so the browser
-tests run on **every** OS instead of skipping where Chrome is missing:
+`ci.yml` selects Chrome differently on Ubuntu and the other hosted platforms:
 
-1. Resolve the exact Chrome-for-Testing stable version from Google's
-   `last-known-good-versions.json` metadata.
-2. Restore `~/.cache/flashbrowse/chrome` from `actions/cache` keyed by
-   `chrome-<os>-<version>`.
-3. Run `flashbrowse setup` - it is idempotent, so on a cache hit it prints
-   "already installed" and exits in milliseconds.
-4. Save the cache on a miss.
+- On Ubuntu, resolve `google-chrome-stable` or `google-chrome` with
+  `command -v`, fail if neither is installed, and set `CHROME_PATH` for the
+  build and soak jobs. GitHub's Ubuntu image lists Google Chrome as installed
+  software. The workflow uses its packaged browser rather than downloading
+  CFT for Linux.
+- On macOS and Windows, resolve the exact Chrome-for-Testing stable version
+  from Google's `last-known-good-versions-with-downloads.json` metadata, which
+  also carries the full Chrome download URL for the platform, restore the
+  platform's managed browser directory from `actions/cache` keyed by
+  `chrome-<os>-<version>` (`~/.cache/flashbrowse/chrome` on macOS and
+  `~/AppData/Local/flashbrowse/chrome` on Windows), run `flashbrowse setup`,
+  and save the cache on a miss. `FLASHBROWSE_PREFER_MANAGED` is enabled only
+  on these platforms.
+- After the workspace suite, those two platforms also run one test against the
+  full Chrome-for-Testing build of the same pinned version: the workflow
+  downloads and unpacks it (`Provision full Chrome (out-of-process iframe
+  test)`), runs `cargo test -p flashbrowse-core --test select_limitations`
+  with `CHROME_PATH` set to that binary (`Out-of-process iframe test (full
+  Chrome)`), and removes the copy afterwards (`Remove the full Chrome copy`).
+  The reason is that the managed `chrome-headless-shell` has no renderer
+  process separation, so there a cross-site frame stays in the parent process and
+  the out-of-process premise of that assertion cannot hold. The Ubuntu leg
+  already runs the full system Chrome and asserts it there.
 
-There is deliberately **no prefix fallback** on the cache key: serving an
-older Chrome would silently change what the tests exercise. A new Chrome
-release invalidates the key and the browser is fetched once more.
+The Ubuntu build job runs one blocking `flashbrowse doctor --json` launch and
+uploads its JSON report even when doctor fails. The Ubuntu soak job runs the
+same blocking preflight before starting its fixture server, then uploads its
+doctor report on success or failure. A failed preflight prevents the soak from
+starting.
 
-The cache holds ~120 MB per OS. GitHub's cache quota is 10 GB per repo, so
-the browser is downloaded roughly once per Chrome release, not once per CI
+The CFT cache has no prefix fallback: an older cached browser would change
+what the tests exercise. A new stable release invalidates the key.
+
+Chromium documents that Ubuntu AppArmor user namespace restrictions can affect
+downloaded developer builds, while the packaged Chrome stable path is
+allowlisted. The prior CI logs did not retain enough browser stderr to establish
+that as the exact cause of the failed CFT launches. See the [Chromium AppArmor
+notes](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md),
+the [GitHub Ubuntu image manifest](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md),
+and the [runner's Chrome installation script](https://raw.githubusercontent.com/actions/runner-images/main/images/ubuntu/scripts/build/install-google-chrome.sh).
+
+The managed archive is a ~100-126 MB download on supported platforms and
+expands to ~205-284 MB on disk. GitHub's cache quota is 10 GB per repository,
+so the browser is downloaded roughly once per Chrome release, not once per CI
 run.
+
+The `build-test` matrix also provisions Firefox 161.0 with the cross-platform
+[setup-firefox action](https://github.com/browser-actions/setup-firefox) for
+the BiDi integration tests. It passes the
+action's executable path through `FIREFOX_PATH` and sets
+`FLASHBROWSE_REQUIRE_FIREFOX=1`; live Firefox tests skip locally when that
+variable is unset and fail in CI if Firefox discovery fails.
 
 ## Observability at release time
 - [ ] `flashbrowse stats --json` shows a healthy error rate (< 1%)
@@ -52,9 +117,9 @@ by `npm`, not by `cargo install`. So:
 | how the user gets it | quarantine? | result |
 |---|---|---|
 | `curl ... \| sh` (our `install.sh`) | no | runs, no signing needed |
-| `npm i -g flashbrowse` / `npx flashbrowse` | no | runs, no signing needed |
-| `cargo install flashbrowse` | no | compiles locally, no signing needed |
-| `brew install flashbrowse` | removed by Homebrew | runs |
+| `cargo install --git ... flashbrowse-cli` | no | compiles locally, no signing needed |
+| `npm i -g flashbrowse` (not published yet) | no | would run, no signing needed |
+| `brew install flashbrowse` (not published yet) | removed by Homebrew | would run |
 | downloaded the `.tar.gz` in a browser and extracted it | **yes** | Gatekeeper blocks it → see below |
 
 For the last case the installer already removes the attribute from the binary
@@ -66,7 +131,7 @@ equivalent for users who copy the binary by hand:
 xattr -dr com.apple.quarantine /usr/local/bin/flashbrowse
 ```
 
-**Windows:** SmartSmartScreen shows a warning for unsigned `.exe` files but
+**Windows:** SmartScreen shows a warning for unsigned `.exe` files but
 does not block them ("More info → Run anyway"). `install.ps1` calls
 `Unblock-File`, which clears the "downloaded from the internet" flag, so the
 warning does not appear for installer users. Code signing with an EV

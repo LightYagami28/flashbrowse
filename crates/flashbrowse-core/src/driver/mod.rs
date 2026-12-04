@@ -1,15 +1,21 @@
-//! Browser engine seam (Chrome CDP today; Firefox BiDi later).
+//! Browser engine seam (Chrome CDP and Firefox WebDriver BiDi).
 //!
-//! [`CdpDriver`] is the production implementation. A future `BiDiDriver` will
-//! live in the `flashbrowse-bidi` crate and plug in behind the same surface.
+//! [`CdpDriver`] and [`BiDiDriver`] both implement [`BrowserDriver`]. The BiDi
+//! driver lives here in `flashbrowse-core` (it depends on the shared tree and
+//! interceptor code); `flashbrowse-bidi` holds only the transport, launcher and
+//! protocol types.
 //!
-//! The seam covers the **engine-neutral** primitives: navigation state,
-//! in-page evaluation, the accessibility tree and screen capture. The input
-//! and DOM-query primitives (`click`, `fill`, `select`) are still CDP-specific
-//! and go straight to the CDP client - a BiDi driver would have to reimplement
-//! them before a Firefox session can act on a page.
+//! The seam covers the **engine-neutral** primitives: resource policy,
+//! in-page evaluation, the accessibility tree and screen capture. The input and
+//! DOM-query primitives (`click`, `fill`, `select`, `press_key`, uploads) are
+//! implemented per engine in `session/` (`session/actions.rs` for CDP,
+//! `session/bidi/actions.rs` for BiDi) rather than on this trait, because they
+//! resolve action ids through engine-specific node handles.
 
+mod bidi;
 mod cdp;
+
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use flashbrowse_cdp::protocol::accessibility::AXNode;
@@ -18,7 +24,24 @@ use serde_json::Value;
 use crate::resource_policy::ResourcePolicy;
 use crate::CoreError;
 
+pub(crate) use bidi::handle_blocked_request;
+pub(crate) use bidi::BIDI_CLOSED_SHADOW_PRELOAD;
+pub use bidi::{BiDiDriver, BidiInterceptController};
 pub use cdp::CdpDriver;
+
+/// CDP session and parent `<iframe>` owner handle for a child frame.
+///
+/// `out_of_process` records whether the frame has its own CDP session, and it
+/// decides how a coordinate must be interpreted. Measured against Chromium: on
+/// the main session, `DOM.getBoxModel` returns main-frame relative quads for an
+/// element inside an in-process frame, both same-origin and cross-origin, while
+/// an out-of-process frame's own session returns frame-local quads.
+#[derive(Debug, Clone)]
+pub struct FrameSession {
+    pub session_id: String,
+    pub owner_backend: Option<i64>,
+    pub out_of_process: bool,
+}
 
 /// Engine-neutral browser primitives (one flattened page target).
 #[async_trait]
@@ -29,10 +52,46 @@ pub trait BrowserDriver: Send + Sync {
     async fn set_blocklist(&self, patterns: Vec<String>) -> Result<(), CoreError>;
     /// Evaluate an expression in the page and return its value.
     async fn evaluate(&self, expression: &str) -> Result<Value, CoreError>;
+    /// Evaluate an expression whose result is a promise, resolving it first.
+    ///
+    /// The default falls back to [`evaluate`](Self::evaluate), which does not
+    /// resolve promises. An engine that can await must override this so
+    /// `await document.fonts.ready`-style waits settle rather than returning a
+    /// `Promise` object.
+    async fn evaluate_awaiting_promise(&self, expression: &str) -> Result<Value, CoreError> {
+        self.evaluate(expression).await
+    }
+    /// Resolve once pending font loads settle (`document.fonts.ready`), then
+    /// return the final `document.fonts.status`.
+    ///
+    /// Engine-neutral: built on [`evaluate_awaiting_promise`](Self::evaluate_awaiting_promise).
+    /// A page with no `FontFaceSet` reports `loaded`.
+    async fn await_fonts_ready(&self) -> Result<Value, CoreError> {
+        self.evaluate_awaiting_promise(
+            "document.fonts && document.fonts.ready ? document.fonts.ready.then(() => document.fonts.status) : 'loaded'",
+        )
+        .await
+    }
     /// Fetch the full accessibility tree.
     async fn get_full_ax_tree(&self) -> Result<Vec<AXNode>, CoreError>;
+    /// Fetch the full accessibility tree plus `node_id -> FrameSession`
+    /// overrides for out-of-process iframes (OOPIFs).
+    async fn get_full_ax_tree_with_sessions(
+        &self,
+    ) -> Result<(Vec<AXNode>, HashMap<String, FrameSession>), CoreError> {
+        Ok((self.get_full_ax_tree().await?, HashMap::new()))
+    }
     /// Capture a PNG screenshot (base64).
     async fn capture_screenshot(&self, full_page: bool) -> Result<String, CoreError>;
+    /// Capture a PNG screenshot (base64) with an optional clip viewport.
+    async fn capture_screenshot_clipped(
+        &self,
+        full_page: bool,
+        clip: Option<flashbrowse_cdp::protocol::page::Viewport>,
+    ) -> Result<String, CoreError> {
+        let _ = clip;
+        self.capture_screenshot(full_page).await
+    }
 }
 
 #[async_trait]
@@ -49,11 +108,29 @@ impl BrowserDriver for CdpDriver {
         CdpDriver::evaluate(self, expression).await
     }
 
+    async fn evaluate_awaiting_promise(&self, expression: &str) -> Result<Value, CoreError> {
+        CdpDriver::evaluate_awaiting_promise(self, expression).await
+    }
+
     async fn get_full_ax_tree(&self) -> Result<Vec<AXNode>, CoreError> {
         CdpDriver::get_full_ax_tree(self).await
     }
 
+    async fn get_full_ax_tree_with_sessions(
+        &self,
+    ) -> Result<(Vec<AXNode>, HashMap<String, FrameSession>), CoreError> {
+        CdpDriver::get_full_ax_tree_with_sessions(self).await
+    }
+
     async fn capture_screenshot(&self, full_page: bool) -> Result<String, CoreError> {
         CdpDriver::capture_screenshot(self, full_page).await
+    }
+
+    async fn capture_screenshot_clipped(
+        &self,
+        full_page: bool,
+        clip: Option<flashbrowse_cdp::protocol::page::Viewport>,
+    ) -> Result<String, CoreError> {
+        CdpDriver::capture_screenshot_clipped(self, full_page, clip).await
     }
 }

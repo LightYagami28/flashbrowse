@@ -1,0 +1,12 @@
+{
+  "id": "console-token-grounding",
+  "fixture": "console-network.html",
+  "goal": "Click \"Run diagnostics\", inspect browser console messages to find the DIAG_TOKEN value, enter that token into Console token, and click Submit console token.",
+  "success": [
+    {
+      "kind": "evaluate",
+      "expression": "document.getElementById('console-status').textContent === 'ok:CONSOLE-KEY-482'"
+    }
+  ],
+  "max_turns": 8
+}

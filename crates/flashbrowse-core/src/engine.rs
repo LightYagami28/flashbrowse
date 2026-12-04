@@ -1,4 +1,7 @@
-//! Browser engine selection (Chrome today; Firefox planned).
+//! Browser engine selection (Chrome CDP and Firefox WebDriver BiDi).
+
+use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum BrowserEngine {
     #[default]
     Chrome,
-    /// WebDriver BiDi (see `flashbrowse-bidi` crate); not yet user-facing.
+    /// Native WebDriver BiDi via `flashbrowse-bidi`.
     Firefox,
 }
 
@@ -17,6 +20,26 @@ impl BrowserEngine {
         match self {
             BrowserEngine::Chrome => "chrome",
             BrowserEngine::Firefox => "firefox",
+        }
+    }
+}
+
+impl fmt::Display for BrowserEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BrowserEngine {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chromium" => Ok(Self::Chrome),
+            "firefox" => Ok(Self::Firefox),
+            other => Err(format!(
+                "invalid browser engine '{other}' (expected 'chrome' or 'firefox')"
+            )),
         }
     }
 }

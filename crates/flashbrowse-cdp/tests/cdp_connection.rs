@@ -9,19 +9,21 @@ use flashbrowse_cdp::{
 #[tokio::test]
 async fn test_cdp_connection_and_get_version() {
     // Skip gracefully when Chrome is absent (CI without browser).
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
-    let chrome = flashbrowse_cdp::launch_chrome(LaunchOptions::default())
+    let mut chrome = flashbrowse_cdp::launch_chrome(LaunchOptions {
+        // This test verifies the WebSocket path. Explicitly select it because
+        // ephemeral launches otherwise prefer the POSIX pipe transport.
+        extra_args: vec!["--remote-debugging-port=0".to_string()],
+        ..Default::default()
+    })
+    .await
+    .expect("launch chrome");
+
+    let client = CdpClient::connect_chrome(&mut chrome)
         .await
-        .expect("launch chrome");
-
-    let ws = chrome.browser_ws_url().to_string();
-    assert!(ws.starts_with("ws://127.0.0.1:"), "ws url: {ws}");
-    assert!(ws.contains("/devtools/browser/"));
-
-    let client = CdpClient::connect(&ws).await.expect("connect");
+        .expect("connect");
 
     // Browser.getVersion - proves handshake + protocolVersion + product.
     let ver = browser::get_version(&client).await.expect("getVersion");
@@ -44,4 +46,23 @@ async fn test_cdp_connection_and_get_version() {
         .await
         .expect("Page.navigate");
     assert!(!nav.frame_id.is_empty());
+    client.shutdown();
+    chrome.shutdown().await;
+
+    // Persistent launch retains a WebSocket endpoint for reattachment.
+    let mut persistent = flashbrowse_cdp::launch_chrome(LaunchOptions {
+        persistent: true,
+        ..Default::default()
+    })
+    .await
+    .expect("launch persistent chrome");
+    let ws = persistent.browser_ws_url().to_string();
+    assert!(ws.starts_with("ws://127.0.0.1:"), "ws url: {ws}");
+    let ws_client = CdpClient::connect(&ws).await.expect("ws reattach");
+    let ws_ver = browser::get_version(&ws_client)
+        .await
+        .expect("ws getVersion");
+    assert!(!ws_ver.product.is_empty());
+    ws_client.shutdown();
+    persistent.shutdown().await;
 }

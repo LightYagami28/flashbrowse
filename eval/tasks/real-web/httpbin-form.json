@@ -5,7 +5,7 @@
   "success": [
     {
       "kind": "evaluate",
-      "expression": "location.href.includes('httpbin') && (document.body.innerText.includes('Bob') || document.body.innerText.includes('form'))"
+      "expression": "(() => { if (location.pathname !== '/post') return false; try { const data = JSON.parse(document.body.innerText); return data.form?.custname === 'Bob' && data.form?.size === 'large'; } catch { return false; } })()"
     }
   ],
   "max_turns": 12

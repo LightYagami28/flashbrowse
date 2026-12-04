@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Typeahead combobox</title></head>
+<body>
+  <input id="combo" role="combobox" aria-expanded="false" aria-controls="listbox"
+         aria-label="Search fruit" placeholder="Search fruit">
+  <div id="listbox" role="listbox" hidden></div>
+  <script>
+    const FRUITS = ['Apple', 'Apricot', 'Banana', 'Cherry'];
+    const input = document.getElementById('combo');
+    const listbox = document.getElementById('listbox');
+    function render(filter) {
+      listbox.innerHTML = '';
+      const matches = FRUITS.filter(function (fruit) {
+        return fruit.toLowerCase().indexOf(String(filter).toLowerCase()) !== -1;
+      });
+      for (const fruit of matches) {
+        const option = document.createElement('div');
+        option.setAttribute('role', 'option');
+        option.setAttribute('data-value', fruit.toLowerCase());
+        option.textContent = fruit;
+        option.addEventListener('click', function () {
+          window.__selected = fruit;
+          input.value = fruit;
+          listbox.setAttribute('hidden', '');
+          input.setAttribute('aria-expanded', 'false');
+        });
+        listbox.appendChild(option);
+      }
+      if (matches.length) {
+        listbox.removeAttribute('hidden');
+        input.setAttribute('aria-expanded', 'true');
+      } else {
+        listbox.setAttribute('hidden', '');
+        input.setAttribute('aria-expanded', 'false');
+      }
+    }
+    input.addEventListener('input', function () { render(input.value); });
+  </script>
+</body>
+</html>

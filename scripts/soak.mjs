@@ -18,6 +18,7 @@
  *   --url <u>         a URL to include; repeatable
  *   --interval <ms>   pause between iterations (default 250)
  *   --screenshot      include a screenshot tool call every N iterations
+ *   --suite <mode>    default | v15 (v15 spins up a local HTTP page and exercises all 18 MCP tools)
  *   --out <file>      write the JSON report here (default: soak-report.json)
  *   --bin <path>      flashbrowse binary (default: target/release/flashbrowse)
  *   --check-report <file>
@@ -34,8 +35,12 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, writeFileSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, writeFileSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import os, { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { execSync } from "node:child_process";
 
 // ---------------------------------------------------------------- arguments
@@ -46,6 +51,7 @@ function parseArgs(argv) {
     urls: [],
     interval: 250,
     screenshotEvery: 20,
+    suite: "default",
     out: "soak-report.json",
     bin: "target/release/flashbrowse",
     checkReport: null,
@@ -64,6 +70,9 @@ function parseArgs(argv) {
         break;
       case "--screenshot":
         args.screenshotEvery = Number(argv[++i]);
+        break;
+      case "--suite":
+        args.suite = argv[++i];
         break;
       case "--out":
         args.out = argv[++i];
@@ -123,6 +132,46 @@ if (!existsSync(BIN)) {
   console.error(`flashbrowse binary not found: ${BIN}`);
   console.error("build it first: cargo build --release");
   process.exit(2);
+}
+const engine = process.env.FLASHBROWSE_ENGINE ?? "chrome";
+if (engine !== "chrome" && engine !== "firefox") {
+  console.error(`unsupported FLASHBROWSE_ENGINE: ${engine}`);
+  process.exit(2);
+}
+const binarySha256 = createHash("sha256").update(readFileSync(BIN)).digest("hex");
+let binaryVersion = "unknown";
+try {
+  binaryVersion = execFileSync(BIN, ["--version"], { encoding: "utf8" }).trim();
+} catch {
+  console.error(`failed to read version from ${BIN}`);
+  process.exit(2);
+}
+
+// Browser version, so a report says which browser actually served the calls.
+// `spawnSync` rather than `execFileSync`: `doctor` exits non-zero when any check
+// fails, and that is exactly when the browser detail still matters, so the JSON
+// on stdout has to be read even then.
+let browserVersion = "unknown";
+let browserDetail = null;
+{
+  const result = spawnSync(BIN, ["--engine", engine, "doctor", "--json"], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  try {
+    const doctor = JSON.parse(result.stdout ?? "");
+    // `doctor` names the Chrome check "chromium".
+    const checkName = engine === "chrome" ? "chromium" : engine;
+    const check = (doctor?.checks ?? []).find((c) => c.check === checkName);
+    if (check?.detail) {
+      browserDetail = String(check.detail);
+      // `detail` reads "<path> (<version>; session launch passed)".
+      const match = browserDetail.match(/\(([^;)]+)/);
+      browserVersion = match ? match[1].trim() : browserDetail;
+    }
+  } catch {
+    // A report without a browser version is still usable; it just says less.
+  }
 }
 
 // ---------------------------------------------------------------- MCP client
@@ -209,10 +258,17 @@ function rssKb(pid) {
   }
 }
 
+function isManagedBrowserLine(line) {
+  return (
+    (line.includes("chrome") && line.includes("flashbrowse-")) ||
+    (line.includes("firefox") && line.includes("flashbrowse-ff-"))
+  );
+}
+
 function chromeCount() {
   try {
     const out = execSync("ps -eo args 2>/dev/null || true", { encoding: "utf8" });
-    return out.split("\n").filter((l) => l.includes("chrome") && l.includes("flashbrowse-")).length;
+    return out.split("\n").filter((l) => isManagedBrowserLine(l)).length;
   } catch {
     return 0;
   }
@@ -226,7 +282,7 @@ function chromeRssKb() {
     );
     let total = 0;
     for (const line of out.split("\n")) {
-      if (line.includes("chrome") && line.includes("flashbrowse-")) {
+      if (isManagedBrowserLine(line)) {
         const parts = line.trim().split(/\s+/);
         total += Number(parts[1]) || 0;
       }
@@ -394,9 +450,60 @@ function evaluateGates({ timeline, durationSec, errorCount, toolCalls, driftRati
   };
 }
 
+// ---------------------------------------------------------------- local v1.5 test fixture
+
+async function startV15FixtureServer() {
+  const pageHtml = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Soak15</title></head><body>
+<h1>Soak V15</h1>
+<input id="f1" aria-label="FullName" />
+<input id="up" type="file" aria-label="UploadInput" />
+<button id="dbl" ondblclick="this.textContent='DblDone'">DblBtn</button>
+<button id="ctx" oncontextmenu="event.preventDefault();this.textContent='CtxDone'">CtxBtn</button>
+<button id="drag">DragSrc</button>
+<button id="drop" onmouseup="this.textContent='DropDone'">DropDst</button>
+<div id="ael" style="cursor:pointer">AelItem</div>
+<div id="scroller" tabindex="0" style="width:160px;height:50px;overflow:auto"><div style="height:300px">Inner</div></div>
+<div id="shadow-host"></div>
+<script>
+console.log('soak-tick');
+document.getElementById('ael').addEventListener('click', () => { document.title = 'AelClicked'; });
+setTimeout(() => {
+  const r = document.getElementById('shadow-host').attachShadow({mode: 'open'});
+  r.innerHTML = '<p class="ready-shadow">ShadowUp</p>';
+}, 50);
+</script></body></html>`;
+  const twoHtml = `<!doctype html><html><head><title>SoakTwo</title></head><body><h1>Page Two</h1></body></html>`;
+  const server = createServer((req, res) => {
+    if (req.url === "/two") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(twoHtml);
+    } else if (req.url === "/api/echo") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ live: true }));
+    } else {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(pageHtml);
+    }
+  });
+  await new Promise((res) => server.listen(0, "127.0.0.1", res));
+  const { port } = server.address();
+  return { server, baseUrl: `http://127.0.0.1:${port}` };
+}
+
 // ---------------------------------------------------------------- soak run
 
-const child = spawn(BIN, ["mcp", "--log-format", "json"], {
+const fileRoot = args.suite === "v15" ? mkdtempSync(join(tmpdir(), "flashbrowse-soak-")) : null;
+const storageRoot =
+  args.suite === "v15" ? mkdtempSync(join(tmpdir(), "flashbrowse-soak-state-")) : null;
+if (fileRoot) {
+  writeFileSync(join(fileRoot, "upload.txt"), "soak-upload-payload\n");
+}
+const v15Server = args.suite === "v15" ? await startV15FixtureServer() : null;
+const mcpArgs = ["mcp", "--log-format", "json"];
+if (fileRoot) mcpArgs.push("--file-root", fileRoot);
+if (storageRoot) mcpArgs.push("--storage-state-root", storageRoot);
+
+const child = spawn(BIN, mcpArgs, {
   stdio: ["pipe", "pipe", "pipe"],
 });
 const client = new McpClient(child);
@@ -408,6 +515,8 @@ const errors = [];
 
 let iteration = 0;
 const startedAt = Date.now();
+// Load at run start: a soak on a busy machine is not a soak.
+const loadAvgStart = os.loadavg().map((n) => Number(n.toFixed(2)));
 const deadline = startedAt + args.minutes * 60_000;
 
 // Progress printer (one line every 30 s).
@@ -438,7 +547,7 @@ client.notify("notifications/initialized", {});
 
 console.log(
   `soak starting: ${args.minutes} min, ${args.urls.length} url(s), ` +
-    `interval ${args.interval}ms, pid ${child.pid}`
+    `engine ${engine}, interval ${args.interval}ms, pid ${child.pid}`
 );
 console.log(`initialize -> ${JSON.stringify(init?.serverInfo ?? {})}`);
 
@@ -495,33 +604,135 @@ let currentUrlIndex = 0;
 
 while (Date.now() < deadline) {
   iteration++;
-  const url = args.urls[currentUrlIndex % args.urls.length];
-  currentUrlIndex++;
+  if (args.suite === "v15" && v15Server) {
+    const base = v15Server.baseUrl;
+    const open = await timed("browser_open", { url: `${base}/` });
+    progress();
 
-  const open = await timed("browser_open", { url });
-  progress();
+    let currentTree = open.text ?? "";
+    const idFor = (label, fallback) => {
+      const line = currentTree.split("\n").find((l) => l.includes(label));
+      const m = line?.match(/^\s*\[(\d+)\]/);
+      return m ? Number(m[1]) : fallback;
+    };
 
-  const tree = open.text ?? "";
-  const ids = actionIds(tree);
-
-  // Exercise a rotating subset of tools against whatever the page offers.
-  await timed("browser_act", {
-    action_id: ids.length ? ids[0] : 1,
-    action: "scroll",
-    value: "down",
-  });
-
-  if (ids.length > 1) {
-    await timed("browser_act", {
-      action_id: ids[1],
-      action: "hover",
+    await timed("browser_wait_for", { selector: ".ready-shadow", timeout_ms: 3000 });
+    const filled = await timed("browser_fill_form", {
+      fields: [{ action_id: idFor("FullName", 1), value: "Ada" }],
     });
-  }
+    if (filled.ok && filled.text) currentTree = filled.text;
+    const uploaded = await timed("browser_upload", {
+      action_id: idFor("UploadInput", 2),
+      files: ["upload.txt"],
+    });
+    if (uploaded.ok && uploaded.text) currentTree = uploaded.text;
+    const dbl = await timed("browser_act", {
+      action_id: idFor("DblBtn", 3),
+      action: "double_click",
+    });
+    if (dbl.ok && dbl.text) currentTree = dbl.text;
+    const ctxClick = await timed("browser_act", {
+      action_id: idFor("CtxBtn", 4),
+      action: "right_click",
+    });
+    if (ctxClick.ok && ctxClick.text) currentTree = ctxClick.text;
+    const drag = await timed("browser_act", {
+      action_id: idFor("DragSrc", 5),
+      target_action_id: idFor("DropDst", 6),
+      action: "drag_and_drop",
+    });
+    if (drag.ok && drag.text) currentTree = drag.text;
+    const ael = await timed("browser_act", {
+      action_id: idFor("AelItem", 7),
+      action: "click",
+    });
+    if (ael.ok && ael.text) currentTree = ael.text;
+    const keyAct = await timed("browser_act", { action: "press_key", value: "Control+k" });
+    if (keyAct.ok && keyAct.text) currentTree = keyAct.text;
+    const ids = actionIds(currentTree);
+    const scrl = await timed("browser_act", {
+      action_id: ids[0] ?? 1,
+      action: "scroll",
+      value: "down",
+      amount: 120,
+    });
+    if (scrl.ok && scrl.text) currentTree = scrl.text;
 
-  await timed("browser_extract_markdown", {});
+    await timed("browser_tabs", { action: "list" });
+    await timed("browser_downloads", { action: "list" });
 
-  if (iteration % args.screenshotEvery === 0) {
-    await timed("browser_screenshot", { full_page: false });
+    await timed("browser_open", { url: `${base}/two` });
+    await timed("browser_navigate", { action: "back" });
+    await timed("browser_navigate", { action: "forward" });
+    await timed("browser_navigate", { action: "back" });
+    const reloaded = await timed("browser_navigate", {
+      action: "reload",
+      ignore_cache: false,
+    });
+    if (reloaded.ok && reloaded.text) currentTree = reloaded.text;
+
+    await timed("browser_route", {
+      action: "add",
+      url_pattern: "*/api/echo",
+      body: '{"mocked":true}',
+    });
+    await timed("browser_evaluate", {
+      expression: "(() => { const x = new XMLHttpRequest(); x.open('GET', '/api/echo', false); x.send(); return x.responseText; })()",
+    });
+    await timed("browser_route", { action: "clear" });
+    await timed("browser_console", { action: "list" });
+    await timed("browser_console", { action: "clear" });
+    await timed("browser_network", { action: "list" });
+    await timed("browser_network", { action: "clear" });
+
+    if (iteration === 1 || iteration % 5 === 0) {
+      await timed("browser_storage_state", { action: "export", name: "soak-state" });
+      const imp = await timed("browser_storage_state", { action: "import", name: "soak-state" });
+      if (imp.ok && imp.text) currentTree = imp.text;
+      const ctx = `soak-ctx-${iteration}`;
+      await timed("browser_contexts", { action: "create", name: ctx });
+      await timed("browser_open", { url: `${base}/` });
+      await timed("browser_contexts", { action: "close", name: ctx });
+    }
+    if (iteration === 1 || iteration % args.screenshotEvery === 0) {
+      await timed("browser_emulate", {
+        viewport: { width: 390, height: 844, device_scale_factor: 2, mobile: true },
+        timezone: "UTC",
+      });
+      await timed("browser_screenshot", { action_id: idFor("DblBtn", 3) });
+      await timed("browser_pdf", { name: "soak-sample" });
+      await timed("browser_emulate", { reset: true });
+    }
+    await timed("browser_extract_markdown", {});
+  } else {
+    const url = args.urls[currentUrlIndex % args.urls.length];
+    currentUrlIndex++;
+
+    const open = await timed("browser_open", { url });
+    progress();
+
+    const tree = open.text ?? "";
+    const ids = actionIds(tree);
+
+    // Exercise a rotating subset of tools against whatever the page offers.
+    await timed("browser_act", {
+      action_id: ids.length ? ids[0] : 1,
+      action: "scroll",
+      value: "down",
+    });
+
+    if (ids.length > 1) {
+      await timed("browser_act", {
+        action_id: ids[1],
+        action: "hover",
+      });
+    }
+
+    await timed("browser_extract_markdown", {});
+
+    if (iteration % args.screenshotEvery === 0) {
+      await timed("browser_screenshot", { full_page: false });
+    }
   }
 
   progress();
@@ -551,6 +762,17 @@ await new Promise((r) => {
     r();
   }, 5000);
 });
+if (v15Server) v15Server.server.close();
+if (fileRoot) {
+  try {
+    rmSync(fileRoot, { recursive: true, force: true });
+  } catch {}
+}
+if (storageRoot) {
+  try {
+    rmSync(storageRoot, { recursive: true, force: true });
+  } catch {}
+}
 
 // ---------------------------------------------------------------- report
 
@@ -559,7 +781,24 @@ const lastTenth = summarize(samples.slice(-Math.max(1, Math.floor(samples.length
 const durationSec = (Date.now() - startedAt) / 1000;
 
 const report = {
+  engine,
+  suite: args.suite,
+  binary_path: BIN,
+  binary_version: binaryVersion,
+  binary_sha256: binarySha256,
+  browser_version: browserVersion,
+  browser_detail: browserDetail,
   startedAt: new Date(startedAt).toISOString(),
+  host: {
+    platform: process.platform,
+    release: os.release(),
+    arch: process.arch,
+    cpu_model: os.cpus()?.[0]?.model ?? "unknown",
+    cpus: os.cpus()?.length ?? null,
+    total_mem_gib: Number((os.totalmem() / 1024 ** 3).toFixed(1)),
+  },
+  load_avg_start: loadAvgStart,
+  load_avg_end: os.loadavg().map((n) => Number(n.toFixed(2))),
   durationSec: Math.round(durationSec),
   minutes: Number(args.minutes),
   urls: args.urls,
@@ -583,8 +822,11 @@ const report = {
   memory: {
     rss_flashbrowse_start_kb: timeline[0]?.rssFb ?? 0,
     rss_flashbrowse_end_kb: timeline.at(-1)?.rssFb ?? 0,
+    rss_managed_browser_start_kb: timeline[0]?.rssChrome ?? 0,
+    rss_managed_browser_end_kb: timeline.at(-1)?.rssChrome ?? 0,
     rss_chrome_start_kb: timeline[0]?.rssChrome ?? 0,
     rss_chrome_end_kb: timeline.at(-1)?.rssChrome ?? 0,
+    managed_browser_processes_end: chromeCount(),
     chrome_processes_end: chromeCount(),
     leak_gate: null,
   },
@@ -605,6 +847,8 @@ report.memory.leak_gate = gate.memory;
 writeFileSync(resolve(args.out), JSON.stringify(report, null, 2));
 
 console.log("\n===== SOAK REPORT =====");
+console.log(`engine            ${report.engine}`);
+console.log(`binary            ${report.binary_version} sha256=${report.binary_sha256}`);
 console.log(`duration          ${report.durationSec}s (${report.iterations} iterations)`);
 console.log(`tool calls        ${report.toolCalls} (${report.throughput_per_sec}/s)`);
 console.log(`error rate        ${report.errorCount} (${((report.errorCount / Math.max(1, report.toolCalls)) * 100).toFixed(2)}%)`);
@@ -623,7 +867,14 @@ console.log(
 console.log(
   `memory chrome     ${report.memory.rss_chrome_start_kb}kB -> ${report.memory.rss_chrome_end_kb}kB`
 );
-console.log(`chrome procs      ${report.memory.chrome_processes_end} at exit`);
+console.log(`managed browsers  ${report.memory.managed_browser_processes_end} process(es) at exit (informational only)`);
+console.log(`suite / browser   ${report.suite} / ${report.browser_version}`);
+console.log(
+  `host              ${report.host.platform} ${report.host.release} ${report.host.arch}, ${report.host.cpu_model}, ${report.host.cpus} cpus, ${report.host.total_mem_gib} GiB`
+);
+console.log(
+  `load average      start ${report.load_avg_start.join(" ")} -> end ${report.load_avg_end.join(" ")}`
+);
 console.log(`report written    ${resolve(args.out)}`);
 
 if (gate.errorFail) console.error("soak FAILED: error rate above 5%");
