@@ -1,10 +1,8 @@
 //! `flashbrowse dump <url> --format markdown|axtree|axtree-nested|raw|fidelity`.
 
-use std::path::PathBuf;
-
 use flashbrowse_core::{
-    compress_with_options, normalize_url, render, render_nested, BrowserSession, CompressOptions,
-    ResourcePolicy, SessionConfig, StealthProfile,
+    compress_with_options, normalize_url, render, render_nested, CompressOptions, EngineSession,
+    EngineSessionConfig,
 };
 
 use flashbrowse_core::observability;
@@ -16,9 +14,7 @@ pub async fn run(
     url: String,
     format: String,
     no_prune: bool,
-    chrome_path: Option<PathBuf>,
-    resource_policy: ResourcePolicy,
-    stealth_profile: StealthProfile,
+    config: EngineSessionConfig,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     match format.as_str() {
@@ -36,13 +32,7 @@ pub async fn run(
             return Err(anyhow::anyhow!("{e}"));
         }
     };
-    let config = SessionConfig {
-        chrome_path,
-        resource_policy,
-        stealth_profile,
-        ..Default::default()
-    };
-    let mut session = BrowserSession::launch(config).await?;
+    let mut session = EngineSession::launch(config).await?;
     let result = async {
         let (opened_tree, fidelity_raw) = if format == "fidelity" {
             session.open_with_raw_snapshot(&url).await?

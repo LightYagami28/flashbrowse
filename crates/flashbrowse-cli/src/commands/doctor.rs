@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use flashbrowse_core::{BrowserSession, SessionConfig};
+use flashbrowse_core::{BrowserEngine, EngineSession, EngineSessionConfig, SessionConfig};
 use serde_json::json;
 
 use super::session_file::{flashbrowse_cache_dir, sessions_dir};
@@ -20,23 +20,28 @@ struct Check {
     level: &'static str,
 }
 
-/// Verify the selected browser can open a real flashbrowse session.
-async fn chromium_check(chrome_override: Option<&PathBuf>) -> Check {
+/// Verify Chromium can open a real flashbrowse CDP session.
+async fn chromium_check(chrome_override: Option<&PathBuf>, required: bool) -> Check {
+    let fail_level = if required { "fail" } else { "warn" };
     let path = match flashbrowse_cdp::find_chrome(chrome_override) {
         Ok(path) => path,
         Err(error) => {
             return Check {
                 name: "chromium",
-                ok: false,
-                level: "fail",
+                ok: !required,
+                level: fail_level,
                 detail: format!("not found: {error}. Run 'flashbrowse setup'."),
             };
         }
     };
 
-    let session = match BrowserSession::launch(SessionConfig {
-        chrome_path: Some(path.clone()),
-        ..SessionConfig::default()
+    let session = match EngineSession::launch(EngineSessionConfig {
+        base: SessionConfig {
+            engine: BrowserEngine::Chrome,
+            chrome_path: Some(path.clone()),
+            ..SessionConfig::default()
+        },
+        ..EngineSessionConfig::default()
     })
     .await
     {
@@ -44,8 +49,8 @@ async fn chromium_check(chrome_override: Option<&PathBuf>) -> Check {
         Err(error) => {
             return Check {
                 name: "chromium",
-                ok: false,
-                level: "fail",
+                ok: !required,
+                level: fail_level,
                 detail: format!(
                     "{} could not start a browser session: {error}. On Linux, install the browser's shared libraries (see the README).",
                     path.display()
@@ -67,8 +72,8 @@ async fn chromium_check(chrome_override: Option<&PathBuf>) -> Check {
         }
         Ok(out) => Check {
             name: "chromium",
-            ok: false,
-            level: "fail",
+            ok: !required,
+            level: fail_level,
             detail: format!(
                 "{} session launch passed but --version failed (exit {:?}): {}",
                 path.display(),
@@ -78,44 +83,86 @@ async fn chromium_check(chrome_override: Option<&PathBuf>) -> Check {
         },
         Err(error) => Check {
             name: "chromium",
-            ok: false,
-            level: "fail",
+            ok: !required,
+            level: fail_level,
             detail: format!("{} could not run --version: {error}", path.display()),
         },
     }
 }
 
+/// Verify Firefox can open a real flashbrowse WebDriver BiDi session.
+async fn firefox_check(firefox_override: Option<&PathBuf>, required: bool) -> Check {
+    let fail_level = if required { "fail" } else { "warn" };
+    let path = match flashbrowse_bidi::find_firefox(firefox_override) {
+        Ok(path) => path,
+        Err(error) => {
+            return Check {
+                name: "firefox",
+                ok: !required,
+                level: fail_level,
+                detail: format!("not found ({error}) - optional unless using --engine firefox"),
+            };
+        }
+    };
+
+    // Probe `--version` BEFORE launching: it is cheap, needs no session, and a
+    // wrapper script that cannot answer it is broken whatever a launch would
+    // say. Reporting "unknown version" as healthy hides exactly that, and the
+    // probe is time-bounded so a hanging wrapper cannot stall doctor.
+    let Some(version) = flashbrowse_bidi::firefox_version(&path).await else {
+        return Check {
+            name: "firefox",
+            ok: !required,
+            level: fail_level,
+            detail: format!(
+                "{} could not report its version (--version failed)",
+                path.display()
+            ),
+        };
+    };
+
+    let session = match EngineSession::launch(EngineSessionConfig {
+        base: SessionConfig {
+            engine: BrowserEngine::Firefox,
+            ..SessionConfig::default()
+        },
+        firefox_path: Some(path.clone()),
+        ..EngineSessionConfig::default()
+    })
+    .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            return Check {
+                name: "firefox",
+                ok: !required,
+                level: fail_level,
+                detail: format!("{} could not start a BiDi session: {error}", path.display()),
+            };
+        }
+    };
+    session.shutdown().await;
+
+    Check {
+        name: "firefox",
+        ok: true,
+        level: "ok",
+        detail: format!("{} ({version}; BiDi session launch passed)", path.display()),
+    }
+}
+
 /// Run all diagnostics and print them. Returns `true` when nothing failed.
-pub async fn run(json_output: bool, chrome_path: Option<PathBuf>) -> anyhow::Result<bool> {
+pub async fn run(
+    json_output: bool,
+    engine: BrowserEngine,
+    chrome_path: Option<PathBuf>,
+    firefox_path: Option<PathBuf>,
+) -> anyhow::Result<bool> {
     let mut checks: Vec<Check> = Vec::new();
 
-    // --- browser ---------------------------------------------------------
-    checks.push(chromium_check(chrome_path.as_ref()).await);
-
-    // --- Firefox (future BiDi; informational) ---------------------------
-    //
-    // The version probe spawns the binary, so it is skipped unless a
-    // Firefox is actually installed - `doctor` must stay fast and must not
-    // launch a browser the user did not ask for.
-    match flashbrowse_bidi::find_firefox(None) {
-        Ok(path) => {
-            checks.push(Check {
-                name: "firefox",
-                ok: true,
-                level: "warn",
-                detail: format!(
-                    "{} - experimental engine; chrome required for open/act today",
-                    path.display()
-                ),
-            });
-        }
-        Err(e) => checks.push(Check {
-            name: "firefox",
-            ok: true,
-            level: "warn",
-            detail: format!("not found ({e}) - optional until BiDi milestone"),
-        }),
-    }
+    // --- browsers --------------------------------------------------------
+    checks.push(chromium_check(chrome_path.as_ref(), engine == BrowserEngine::Chrome).await);
+    checks.push(firefox_check(firefox_path.as_ref(), engine == BrowserEngine::Firefox).await);
 
     // --- managed install -------------------------------------------------
     let managed = super::setup::managed_chrome_dir();
@@ -369,7 +416,8 @@ fn mem_available_mb_windows() -> Option<u64> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn chrome_cmdline_has_flashbrowse_profile(cmdline: &str) -> bool {
     let lower = cmdline.to_ascii_lowercase();
-    (lower.contains("chrome") || lower.contains("chromium")) && lower.contains("flashbrowse-")
+    ((lower.contains("chrome") || lower.contains("chromium")) && lower.contains("flashbrowse-"))
+        || (lower.contains("firefox") && lower.contains("flashbrowse-ff-"))
 }
 
 fn count_orphan_browsers() -> usize {
@@ -392,7 +440,7 @@ fn count_orphan_browsers() -> usize {
             .args([
                 "-NoProfile",
                 "-Command",
-                "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'flashbrowse-' -and ($_.CommandLine -match 'chrome' -or $_.CommandLine -match 'chromium') } | Measure-Object | Select-Object -ExpandProperty Count",
+                "Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -match 'flashbrowse-' -and ($_.CommandLine -match 'chrome' -or $_.CommandLine -match 'chromium')) -or ($_.CommandLine -match 'flashbrowse-ff-' -and $_.CommandLine -match 'firefox') } | Measure-Object | Select-Object -ExpandProperty Count",
             ])
             .output();
         match out {
@@ -415,6 +463,8 @@ mod tests {
 
     #[cfg(unix)]
     use super::chromium_check;
+    #[cfg(unix)]
+    use super::firefox_check;
 
     #[test]
     fn first_line_skips_leading_blank_lines() {
@@ -446,10 +496,56 @@ mod tests {
         .expect("write fake browser");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
-        let check = chromium_check(Some(&fake)).await;
+        let check = chromium_check(Some(&fake), true).await;
         assert!(!check.ok, "version-only stub must fail the browser check");
         assert!(check.detail.contains(fake.to_string_lossy().as_ref()));
         assert!(check.detail.contains("could not start a browser session"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Firefox that cannot answer `--version` must not be reported as
+    /// healthy: the version probe is the only thing that catches a broken
+    /// wrapper. The probe runs before any launch, so this needs no real
+    /// Firefox and no browser session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn firefox_check_rejects_a_browser_that_cannot_report_its_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "flashbrowse-doctor-ff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let stub = dir.join("firefox");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 1; fi\nexit 1\n",
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let check = firefox_check(Some(&stub), true).await;
+        assert!(
+            !check.ok,
+            "a Firefox that cannot report its version must not be ok: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("--version failed"),
+            "unexpected detail: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains(stub.to_string_lossy().as_ref()),
+            "the detail must name the binary: {}",
+            check.detail
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -463,6 +559,9 @@ mod cmdline_tests {
     fn recognizes_flashbrowse_chrome_cmdline() {
         assert!(chrome_cmdline_has_flashbrowse_profile(
             "/usr/bin/chrome-headless-shell --user-data-dir=/tmp/flashbrowse-42-deadbeef"
+        ));
+        assert!(chrome_cmdline_has_flashbrowse_profile(
+            "/usr/bin/firefox --headless --profile /tmp/flashbrowse-ff-42-deadbeef"
         ));
         assert!(!chrome_cmdline_has_flashbrowse_profile(
             "/usr/bin/chrome --user-data-dir=/tmp/my-profile"

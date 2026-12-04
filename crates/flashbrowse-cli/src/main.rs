@@ -36,7 +36,7 @@ compile_error!("flashbrowse requires panic unwinding for MCP recovery.");
 mod commands;
 mod resource_policy;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 
 fn main() -> std::process::ExitCode {
@@ -156,9 +156,17 @@ fn env_text_only() -> bool {
 #[derive(Debug, Parser)]
 #[command(name = "flashbrowse", version, about)]
 struct Cli {
+    /// Browser engine: `chrome` (default, CDP) or `firefox` (WebDriver BiDi).
+    #[arg(long, global = true, env = "FLASHBROWSE_ENGINE", default_value = "chrome", value_parser = ["chrome", "chromium", "firefox"])]
+    engine: String,
+
     /// Explicit Chromium path (overrides `CHROME_PATH`/`CHROME_BINARY`).
     #[arg(long, global = true, env = "CHROME_PATH")]
     chrome_path: Option<PathBuf>,
+
+    /// Explicit Firefox path (overrides `FIREFOX_PATH`).
+    #[arg(long, global = true, env = "FIREFOX_PATH")]
+    firefox_path: Option<PathBuf>,
 
     /// Block decorative media in addition to fonts/trackers.
     /// Env `FLASHBROWSE_TEXT_ONLY=1|true|yes` enables it; `0|false|no` disables
@@ -197,9 +205,12 @@ enum Commands {
     /// Start the Model Context Protocol stdio server for AI agents.
     Mcp {
         /// Attach to an existing Chrome debugging endpoint instead of launching.
-        #[arg(long, conflicts_with = "user_data_dir")]
+        #[arg(long, conflicts_with_all = ["user_data_dir", "bidi_url"])]
         cdp_url: Option<String>,
-        /// Launch Chrome with this profile directory.
+        /// Attach to an existing Firefox WebDriver BiDi endpoint instead of launching.
+        #[arg(long, conflicts_with_all = ["user_data_dir", "cdp_url"])]
+        bidi_url: Option<String>,
+        /// Launch browser with this profile directory.
         #[arg(long)]
         user_data_dir: Option<PathBuf>,
         /// Confine MCP browser storage-state files to this directory.
@@ -218,9 +229,12 @@ enum Commands {
         #[arg(long)]
         session_id: Option<String>,
         /// Attach to an existing Chrome debugging endpoint instead of launching.
-        #[arg(long, conflicts_with = "user_data_dir")]
+        #[arg(long, conflicts_with_all = ["user_data_dir", "bidi_url"])]
         cdp_url: Option<String>,
-        /// Launch Chrome with this profile directory.
+        /// Attach to an existing Firefox WebDriver BiDi endpoint instead of launching.
+        #[arg(long, conflicts_with_all = ["user_data_dir", "cdp_url"])]
+        bidi_url: Option<String>,
+        /// Launch browser with this profile directory.
         #[arg(long)]
         user_data_dir: Option<PathBuf>,
     },
@@ -294,8 +308,33 @@ enum Commands {
     },
 }
 
+/// True when `id` was given on the command line (not from env or a default).
+///
+/// Global args are propagated to subcommand matches, so both levels are
+/// checked: `flashbrowse --engine firefox act ...` and
+/// `flashbrowse act ... --engine firefox` must behave the same.
+fn flag_was_explicit(matches: &clap::ArgMatches, id: &str) -> bool {
+    let from_cli = |m: &clap::ArgMatches| {
+        matches!(
+            m.value_source(id),
+            Some(clap::parser::ValueSource::CommandLine)
+        )
+    };
+    if from_cli(matches) {
+        return true;
+    }
+    matches
+        .subcommand()
+        .map(|(_, sub)| from_cli(sub))
+        .unwrap_or(false)
+}
+
 async fn run_cli() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let engine_explicit = flag_was_explicit(&matches, "engine");
+    let chrome_path_explicit = flag_was_explicit(&matches, "chrome_path");
+    let firefox_path_explicit = flag_was_explicit(&matches, "firefox_path");
     let text_only = cli.text_only || env_text_only();
     let resource_policy = resource_policy::resolve_resource_policy(
         text_only,
@@ -307,6 +346,33 @@ async fn run_cli() -> anyhow::Result<()> {
         .log_format
         .parse::<flashbrowse_core::observability::LogFormat>()
         .map_err(|e| anyhow::anyhow!(e))?;
+    let engine = cli
+        .engine
+        .parse::<flashbrowse_core::BrowserEngine>()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    // A binary path for the engine that is NOT selected can only be ignored, so
+    // reject it when the user typed it. Values that merely came from the
+    // environment (`CHROME_PATH` is often set globally) stay tolerated.
+    // `doctor` is exempt: it probes BOTH browsers, so it legitimately takes a
+    // path for each one whatever `--engine` says.
+    let probes_both_engines = matches
+        .subcommand()
+        .is_some_and(|(name, _)| name == "doctor");
+    if !probes_both_engines {
+        match engine {
+            flashbrowse_core::BrowserEngine::Chrome if firefox_path_explicit => {
+                return Err(anyhow::anyhow!(
+                    "--firefox-path requires --engine firefox (selected engine: chrome)"
+                ));
+            }
+            flashbrowse_core::BrowserEngine::Firefox if chrome_path_explicit => {
+                return Err(anyhow::anyhow!(
+                    "--chrome-path requires --engine chrome (selected engine: firefox)"
+                ));
+            }
+            _ => {}
+        }
+    }
     let stealth_profile = cli
         .stealth_profile
         .parse::<flashbrowse_core::StealthProfile>()
@@ -369,69 +435,75 @@ async fn run_cli() -> anyhow::Result<()> {
 
     let op_name = command_op_name(&cli.command);
 
+    let base_config = flashbrowse_core::EngineSessionConfig {
+        base: flashbrowse_core::SessionConfig {
+            engine,
+            chrome_path: cli.chrome_path.clone(),
+            resource_policy,
+            stealth_profile,
+            ..Default::default()
+        },
+        firefox_path: cli.firefox_path.clone(),
+        ..Default::default()
+    };
+
     let run = async {
         match cli.command {
             Commands::Mcp {
                 cdp_url,
+                bidi_url,
                 user_data_dir,
                 storage_state_root,
                 file_root,
             } => {
-                commands::mcp::run(
-                    cli.chrome_path,
-                    resource_policy,
-                    stealth_profile,
-                    cdp_url,
-                    user_data_dir,
-                    storage_state_root,
-                    file_root,
-                )
-                .await
+                let mut config = base_config;
+                config.base.cdp_url = cdp_url;
+                config.bidi_url = bidi_url;
+                config.base.user_data_dir = user_data_dir;
+                config.base.storage_state_root = storage_state_root;
+                config.base.mcp_file_root = file_root;
+                commands::mcp::run(config).await
             }
             Commands::Open {
                 url,
                 session_id,
                 cdp_url,
+                bidi_url,
                 user_data_dir,
             } => {
-                commands::open::run(
-                    url,
-                    session_id,
-                    cli.chrome_path,
-                    resource_policy,
-                    stealth_profile,
-                    cdp_url,
-                    user_data_dir,
-                )
-                .await
+                let mut config = base_config;
+                config.base.cdp_url = cdp_url;
+                config.bidi_url = bidi_url;
+                config.base.user_data_dir = user_data_dir;
+                commands::open::run(url, session_id, config).await
             }
             Commands::Act {
                 action_id,
                 session_id,
                 action,
                 value,
-            } => commands::act::run(session_id, action_id, action, value, cli.chrome_path).await,
+            } => {
+                commands::act::run(
+                    session_id,
+                    action_id,
+                    action,
+                    value,
+                    cli.chrome_path,
+                    cli.firefox_path,
+                    engine_explicit.then_some(engine),
+                )
+                .await
+            }
             Commands::Dump {
                 url,
                 format,
                 no_prune,
-            } => {
-                commands::dump::run(
-                    url,
-                    format,
-                    no_prune,
-                    cli.chrome_path,
-                    resource_policy,
-                    stealth_profile,
-                )
-                .await
-            }
-            Commands::Bench { urls } => {
-                commands::bench::run(urls, cli.chrome_path, resource_policy, stealth_profile).await
-            }
+            } => commands::dump::run(url, format, no_prune, base_config).await,
+            Commands::Bench { urls } => commands::bench::run(urls, base_config).await,
             Commands::Setup { force } => commands::setup::run(force).await,
             Commands::Doctor { json } => {
-                let ok = commands::doctor::run(json, cli.chrome_path).await?;
+                let ok =
+                    commands::doctor::run(json, engine, cli.chrome_path, cli.firefox_path).await?;
                 if !ok {
                     std::process::exit(1);
                 }

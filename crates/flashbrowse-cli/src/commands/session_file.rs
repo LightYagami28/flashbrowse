@@ -8,12 +8,29 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use flashbrowse_core::{DetachedSession, ResourcePolicy};
+use flashbrowse_core::{BrowserEngine, EngineDetachedSession, ResourcePolicy};
 use serde::{Deserialize, Serialize};
 
 /// JSON serializable session record.
+/// Current on-disk record shape.
+///
+/// Bump this when a change would make an older reader act on a record it does
+/// not fully understand. `1` is every record written before 1.7.0 (no `engine`
+/// field); `2` adds `engine` and `target_url`.
+pub const SESSION_SCHEMA_VERSION: u32 = 2;
+
+/// Schema version assumed for a record that predates the field.
+fn legacy_schema() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedSession {
+    /// Record shape version; missing means [`legacy_schema`].
+    #[serde(default = "legacy_schema")]
+    pub schema: u32,
+    #[serde(default)]
+    pub engine: BrowserEngine,
     pub browser_ws_url: String,
     pub target_id: String,
     pub pid: u32,
@@ -25,6 +42,9 @@ pub struct PersistedSession {
     pub text_only: bool,
     #[serde(default)]
     pub resource_policy: Option<ResourcePolicy>,
+    /// Last observed URL used to resolve Firefox context ids after re-attach.
+    #[serde(default)]
+    pub target_url: Option<String>,
     pub created_at: u64,
 }
 
@@ -68,22 +88,18 @@ fn sanitized(id: &str) -> Option<String> {
 
 pub fn write_session(
     id: &str,
-    detached: &DetachedSession,
+    detached: &EngineDetachedSession,
     owned_profile: bool,
+    target_url: Option<&str>,
 ) -> anyhow::Result<()> {
     let id = sanitized(id).ok_or_else(|| anyhow::anyhow!("invalid session id"))?;
-    let dir = sessions_dir();
-    fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    }
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let rec = PersistedSession {
+        schema: SESSION_SCHEMA_VERSION,
+        engine: detached.engine,
         browser_ws_url: detached.browser_ws_url.clone(),
         target_id: detached.target_id.clone(),
         pid: detached.pid,
@@ -91,9 +107,47 @@ pub fn write_session(
         owned_profile,
         text_only: detached.resource_policy == ResourcePolicy::TextOnly,
         resource_policy: Some(detached.resource_policy),
+        target_url: target_url.map(str::to_string),
         created_at,
     };
-    let json = serde_json::to_string_pretty(&rec)?;
+    write_record(&id, &rec)
+}
+
+/// Refresh the stored target identity after a successful Firefox action.
+/// Browser process and profile ownership stay as originally recorded.
+pub fn update_session_target(id: &str, target_id: &str, target_url: &str) -> anyhow::Result<()> {
+    let id = sanitized(id).ok_or_else(|| anyhow::anyhow!("invalid session id"))?;
+    let mut record = read_session(&id)?.ok_or_else(|| anyhow::anyhow!("no session '{id}'"))?;
+    update_target_metadata(&mut record, target_id, target_url);
+    write_record(&id, &record)
+}
+
+fn update_target_metadata(record: &mut PersistedSession, target_id: &str, target_url: &str) {
+    record.target_id = target_id.to_string();
+    if !target_url.is_empty() {
+        record.target_url = Some(target_url.to_string());
+    }
+}
+
+/// Remove only a session file written before a failed detach operation.
+pub fn discard_session_record(id: &str) -> anyhow::Result<()> {
+    let id = sanitized(id).ok_or_else(|| anyhow::anyhow!("invalid session id"))?;
+    match fs::remove_file(session_file(&id)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_record(id: &str, rec: &PersistedSession) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(rec)?;
+    let dir = sessions_dir();
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
     // Atomic write: create 0600 from birth (no world-readable window),
     // write temp in the same dir, then rename over the final path (M7).
     // NOTE: the file contains a bearer DevTools URL by design - 0600 is
@@ -140,11 +194,23 @@ pub fn read_session(id: &str) -> anyhow::Result<Option<PersistedSession>> {
 }
 
 pub fn remove_session(id: &str) -> anyhow::Result<()> {
+    remove_session_inner(id, false)
+}
+
+/// Remove the record but keep its owned profile directory.
+///
+/// Used when a live process may still be using that profile: deleting a running
+/// browser's profile is worse than leaking a temp directory.
+pub fn remove_session_keeping_profile(id: &str) -> anyhow::Result<()> {
+    remove_session_inner(id, true)
+}
+
+fn remove_session_inner(id: &str, keep_profile: bool) -> anyhow::Result<()> {
     if let Some(rec) = read_session(id)? {
         // Best-effort profile cleanup - ONLY under the temp dir to avoid
         // deleting a caller-supplied profile path (H1 defense in depth).
         // Canonicalize first: `starts_with` alone lets `/tmp/../etc` pass.
-        if rec.owned_profile {
+        if should_remove_owned_profile(&rec, keep_profile) {
             match std::fs::canonicalize(&rec.user_data_dir) {
                 Ok(p) => {
                     let tmp = std::fs::canonicalize(std::env::temp_dir())?;
@@ -164,6 +230,15 @@ pub fn remove_session(id: &str) -> anyhow::Result<()> {
         fs::remove_file(session_file(id))?;
     }
     Ok(())
+}
+
+/// Whether removing a record should also delete its owned profile directory.
+///
+/// Three independent reasons to keep it: the caller asked us to (a live process
+/// may still be using it), the record does not claim ownership, or the record
+/// comes from a newer flashbrowse whose profile layout we may not understand.
+fn should_remove_owned_profile(rec: &PersistedSession, keep_profile: bool) -> bool {
+    rec.owned_profile && !keep_profile && rec.schema <= SESSION_SCHEMA_VERSION
 }
 
 fn remove_owned_profile(path: &Path) -> std::io::Result<()> {
@@ -201,25 +276,28 @@ fn is_transient_profile_cleanup_error(error: &std::io::Error) -> bool {
     }
 }
 
-/// Verify `pid` still belongs to a Chrome process (H2: PID-reuse safety).
-/// Unix: checks `/proc/<pid>/cmdline` for "chrome" (or "chromium").
-/// Windows: best-effort `true` (no /proc; `tasklist` check is brittle).
-pub fn pid_belongs_to_chrome(pid: u32) -> bool {
+/// Verify `pid` still belongs to the expected browser process (H2: PID-reuse safety).
+/// Unix: checks `/proc/<pid>/cmdline` (or `ps`). Windows: best-effort `true`.
+pub fn pid_belongs_to_browser(pid: u32, engine: BrowserEngine) -> bool {
     if pid == 0 {
         return false;
     }
+    let matches_engine = |cmd: &str| {
+        let lower = cmd.to_ascii_lowercase();
+        match engine {
+            BrowserEngine::Chrome => lower.contains("chrome") || lower.contains("chromium"),
+            BrowserEngine::Firefox => lower.contains("firefox"),
+        }
+    };
     #[cfg(target_os = "linux")]
     {
         if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
-            let lower = cmdline.to_ascii_lowercase();
-            return lower.contains("chrome") || lower.contains("chromium");
+            return matches_engine(&cmdline);
         }
-        // /proc unreadable: refuse rather than risk a wrong kill.
         false
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        // macOS/BSD: no /proc - ask `ps` for the command name.
         let out = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .stdin(std::process::Stdio::null())
@@ -228,14 +306,15 @@ pub fn pid_belongs_to_chrome(pid: u32) -> bool {
             .output();
         match out {
             Ok(o) if o.status.success() => {
-                let comm = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                comm.contains("chrome") || comm.contains("chromium")
+                let comm = String::from_utf8_lossy(&o.stdout);
+                matches_engine(&comm)
             }
             _ => false,
         }
     }
     #[cfg(not(unix))]
     {
+        let _ = matches_engine;
         true
     }
 }
@@ -315,6 +394,32 @@ pub fn kill_pid(pid: u32) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{update_target_metadata, PersistedSession};
+
+    #[test]
+    fn older_records_without_a_target_url_remain_readable() {
+        let record: PersistedSession = serde_json::from_str(
+            r#"{"engine":"firefox","browser_ws_url":"ws://127.0.0.1:1/session","target_id":"ctx-old","pid":42,"user_data_dir":"/tmp/profile","created_at":7}"#,
+        )
+        .expect("deserialize legacy session");
+        assert_eq!(record.target_url, None);
+    }
+
+    #[test]
+    fn target_refresh_preserves_process_and_profile_metadata() {
+        let mut record: PersistedSession = serde_json::from_str(
+            r#"{"engine":"firefox","browser_ws_url":"ws://127.0.0.1:1/session","target_id":"ctx-old","pid":42,"user_data_dir":"/tmp/profile","owned_profile":true,"resource_policy":"text-only","target_url":"https://old.example/","created_at":7}"#,
+        )
+        .expect("deserialize session");
+        update_target_metadata(&mut record, "ctx-new", "https://new.example/");
+        assert_eq!(record.target_id, "ctx-new");
+        assert_eq!(record.target_url.as_deref(), Some("https://new.example/"));
+        assert_eq!(record.pid, 42);
+        assert_eq!(record.user_data_dir, "/tmp/profile");
+        assert!(record.owned_profile);
+        assert_eq!(record.created_at, 7);
+    }
+
     #[test]
     fn profile_cleanup_retries_transient_directory_changes() {
         assert!(super::is_transient_profile_cleanup_error(
@@ -339,5 +444,43 @@ mod tests {
             r#"{"browser_ws_url":"ws://127.0.0.1:1", "target_id":"target", "pid":1, "user_data_dir":"/tmp/user-profile", "created_at":0}"#,
         ).unwrap();
         assert!(!record.owned_profile);
+    }
+
+    fn owned_record(schema: Option<u32>) -> PersistedSession {
+        let schema = schema
+            .map(|v| format!(r#""schema":{v},"#))
+            .unwrap_or_default();
+        serde_json::from_str(&format!(
+            r#"{{{schema}"browser_ws_url":"ws://127.0.0.1:1","target_id":"t","pid":1,"user_data_dir":"/tmp/p","owned_profile":true,"created_at":0}}"#
+        ))
+        .expect("deserialize session")
+    }
+
+    #[test]
+    fn a_record_without_a_schema_field_reads_as_legacy() {
+        assert_eq!(owned_record(None).schema, 1);
+        assert_eq!(owned_record(Some(super::SESSION_SCHEMA_VERSION)).schema, 2);
+    }
+
+    #[test]
+    fn owned_profile_removal_respects_ownership_schema_and_the_keep_flag() {
+        let current = owned_record(Some(super::SESSION_SCHEMA_VERSION));
+        assert!(super::should_remove_owned_profile(&current, false));
+        // A live process may still be using it.
+        assert!(!super::should_remove_owned_profile(&current, true));
+
+        // Legacy records still get their owned profile cleaned up.
+        assert!(super::should_remove_owned_profile(
+            &owned_record(None),
+            false
+        ));
+
+        // A record from a newer flashbrowse is not ours to interpret.
+        let newer = owned_record(Some(super::SESSION_SCHEMA_VERSION + 1));
+        assert!(!super::should_remove_owned_profile(&newer, false));
+
+        let mut unowned = current.clone();
+        unowned.owned_profile = false;
+        assert!(!super::should_remove_owned_profile(&unowned, false));
     }
 }

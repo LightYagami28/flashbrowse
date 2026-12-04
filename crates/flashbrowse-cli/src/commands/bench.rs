@@ -1,13 +1,9 @@
 //! `flashbrowse bench [urls...]` - token/latency/memory benchmarks.
 
-use std::path::PathBuf;
 use std::time::Instant;
 
-use flashbrowse_cdp::protocol::runtime;
 use flashbrowse_core::observability;
-use flashbrowse_core::{
-    normalize_url, BrowserSession, ResourcePolicy, SessionConfig, StealthProfile,
-};
+use flashbrowse_core::{normalize_url, EngineSession, EngineSessionConfig};
 
 /// Standard default targets (kept network-minimal for CI speed).
 const DEFAULT_URLS: &[&str] = &["https://example.com"];
@@ -36,12 +32,7 @@ fn rss_mb(_pid: Option<u32>) -> Option<f64> {
 }
 
 /// Run benchmarks against `urls` (or defaults) and print a table.
-pub async fn run(
-    urls: Vec<String>,
-    chrome_path: Option<PathBuf>,
-    resource_policy: ResourcePolicy,
-    stealth_profile: StealthProfile,
-) -> anyhow::Result<()> {
+pub async fn run(urls: Vec<String>, config: EngineSessionConfig) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     let targets: Vec<String> = if urls.is_empty() {
         DEFAULT_URLS.iter().map(|s| s.to_string()).collect()
@@ -83,7 +74,7 @@ pub async fn run(
     let mut any_fail = false;
     let mut last_settle = None;
     for url in &targets {
-        match bench_one(url, chrome_path.clone(), resource_policy, stealth_profile).await {
+        match bench_one(url, config.clone()).await {
             Ok(row) => {
                 last_settle = row.settle.clone();
                 crate::write_stdout(format_args!(
@@ -156,21 +147,10 @@ struct BenchRow {
     settle: Option<flashbrowse_core::observability::SettleBreakdown>,
 }
 
-async fn bench_one(
-    url: &str,
-    chrome_path: Option<PathBuf>,
-    resource_policy: ResourcePolicy,
-    stealth_profile: StealthProfile,
-) -> anyhow::Result<BenchRow> {
-    let config = SessionConfig {
-        chrome_path,
-        resource_policy,
-        stealth_profile,
-        ..Default::default()
-    };
+async fn bench_one(url: &str, config: EngineSessionConfig) -> anyhow::Result<BenchRow> {
     let start = Instant::now();
     let startup_start = Instant::now();
-    let mut session = BrowserSession::launch(config).await?;
+    let mut session = EngineSession::launch(config).await?;
     let startup_ms = startup_start.elapsed().as_millis();
     let tree = match session.open(url).await {
         Ok(t) => t,
@@ -184,19 +164,11 @@ async fn bench_one(
     let pid = session.pid();
 
     // Raw HTML token estimate from in-page outerHTML.
-    let raw_chars = match runtime::evaluate(
-        &session.client(),
-        session.session_id(),
-        "document.documentElement.outerHTML.length",
-    )
-    .await
+    let raw_chars = match session
+        .evaluate("document.documentElement.outerHTML.length")
+        .await
     {
-        Ok(r) => r
-            .result
-            .value
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(0),
+        Ok(val) => val.as_u64().map(|n| n as usize).unwrap_or(0),
         Err(_) => 0,
     };
 

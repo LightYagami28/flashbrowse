@@ -1,27 +1,17 @@
 //! `flashbrowse open <url>` - print the compressed action tree.
 
-use std::path::PathBuf;
+use flashbrowse_core::{normalize_url, BrowserEngine, EngineSession, EngineSessionConfig};
 
-use flashbrowse_core::{
-    normalize_url, BrowserSession, ResourcePolicy, SessionConfig, StealthProfile,
-};
-
-use super::session_file::write_session;
+use super::session_file::{discard_session_record, write_session};
 use flashbrowse_core::observability;
 
 /// Ephemeral `open` or persistent (`--session-id` detach).
 pub async fn run(
     url: String,
     session_id: Option<String>,
-    chrome_path: Option<PathBuf>,
-    resource_policy: ResourcePolicy,
-    stealth_profile: StealthProfile,
-    cdp_url: Option<String>,
-    user_data_dir: Option<PathBuf>,
+    mut config: EngineSessionConfig,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
-    // Resolve before launching: a typo must not cost a browser, and the raw
-    // CDP error for a scheme-less host ("invalid URL") says nothing useful.
     let url = match normalize_url(&url) {
         Ok(u) => u,
         Err(e) => {
@@ -29,22 +19,34 @@ pub async fn run(
             return Err(anyhow::anyhow!("{e}"));
         }
     };
-    // Validate the session id BEFORE launching Chrome: an invalid id must not
+    // Validate the session id BEFORE launching the browser: an invalid id must not
     // spawn a persistent browser with no session file to stop it.
     if let Some(id) = session_id.as_deref() {
         crate::commands::session_file::validate_session_id(id)?;
+        // `open` always launches, so a second call under an id that still has a
+        // live browser would overwrite the record and orphan the first browser,
+        // leaving `close` unable to stop it. Refuse instead. A record whose
+        // browser is already gone is stale and safe to drop.
+        if let Some(existing) = crate::commands::session_file::read_session(id)? {
+            if crate::commands::session_file::pid_alive(existing.pid)
+                && crate::commands::session_file::pid_belongs_to_browser(
+                    existing.pid,
+                    existing.engine,
+                )
+            {
+                return Err(anyhow::anyhow!(
+                    "session '{id}' already has a live browser (pid {}); stop it with \
+                     'flashbrowse close --session-id {id}' or use a different id",
+                    existing.pid
+                ));
+            }
+            crate::commands::session_file::discard_session_record(id)?;
+        }
     }
-    let owned_profile = user_data_dir.is_none() && cdp_url.is_none();
-    let config = SessionConfig {
-        chrome_path,
-        resource_policy,
-        stealth_profile,
-        persistent: session_id.is_some(),
-        cdp_url,
-        user_data_dir,
-        ..Default::default()
-    };
-    let mut session = BrowserSession::launch(config).await?;
+    let owned_profile =
+        config.user_data_dir.is_none() && config.cdp_url.is_none() && config.bidi_url.is_none();
+    config.persistent = session_id.is_some();
+    let mut session = EngineSession::launch(config).await?;
     let result = session.open(&url).await;
     // Capture the settle breakdown before the session is consumed below.
     let settle = session.last_settle().cloned();
@@ -68,8 +70,16 @@ pub async fn run(
             match session_id {
                 Some(id) => {
                     let metadata = session.detached_metadata();
-                    write_session(&id, &metadata, owned_profile)?;
-                    let detached = session.detach();
+                    let target_url = (metadata.engine == BrowserEngine::Firefox)
+                        .then(|| session.current_url().to_string());
+                    write_session(&id, &metadata, owned_profile, target_url.as_deref())?;
+                    let detached = match session.detach_async().await {
+                        Ok(detached) => detached,
+                        Err(error) => {
+                            discard_session_record(&id)?;
+                            return Err(error.into());
+                        }
+                    };
                     crate::write_stdout(format_args!("{tree}"))?;
                     crate::write_stdout(format_args!(
                         "(persistent session '{id}' pid {} - 'flashbrowse close --session-id {id}' to stop)",
