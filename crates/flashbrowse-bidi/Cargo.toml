@@ -15,7 +15,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
-url = { workspace = true }
 which = { workspace = true }
 
 # Safe process-group signaling for owned Firefox trees.
