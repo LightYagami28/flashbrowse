@@ -387,6 +387,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "which",
+ "win-handles-sys",
 ]
 
 [[package]]

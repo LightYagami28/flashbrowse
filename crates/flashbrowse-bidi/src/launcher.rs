@@ -295,6 +295,8 @@ async fn launch_connected_firefox_inner(
 async fn launch_firefox_inner(opts: FirefoxLaunchOptions) -> Result<FirefoxProcess, BidiError> {
     crate::transport::require_runtime()?;
     let firefox_path = find_firefox(opts.firefox_path.as_ref())?;
+    #[cfg(windows)]
+    protect_parent_stdio()?;
     let (user_data_dir, owned_dir) = match opts.user_data_dir {
         Some(dir) => {
             create_dir_all(&dir)?;
@@ -630,6 +632,41 @@ fn log_profile_cleanup_error(path: &Path, err: std::io::Error) {
 fn configure_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.as_std_mut().process_group(0);
+}
+
+/// Drop the inherit flag from this process's own standard handles before the
+/// browser is spawned.
+///
+/// Windows only. The Rust standard library always passes bInheritHandles =
+/// TRUE to CreateProcessW, so every inheritable handle of this process is
+/// copied into the browser, including the write end of a pipe this process
+/// writes to. When the browser outlives the CLI (a detached, persistent
+/// session), it keeps that pipe open and a reader that waits for the end of
+/// the output never sees it: 'flashbrowse --engine firefox open URL | cat'
+/// hangs forever on Windows. Clearing HANDLE_FLAG_INHERIT on the three
+/// standard handles removes the leak at its source.
+///
+/// The browser still gets the standard handles it is meant to have: the
+/// standard library duplicates the handles it passes to the child with the
+/// inherit flag set, independently of the flag on the parent's own copy.
+///
+/// This mirrors flashbrowse-cdp, which does the same for Chromium.
+#[cfg(windows)]
+fn protect_parent_stdio() -> std::io::Result<()> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use win_handles_sys::{set_handle_information, HandleFlags};
+
+    fn clear_inherit(handle: impl AsHandle + AsRawHandle) -> std::io::Result<()> {
+        let raw = handle.as_raw_handle();
+        if raw.is_null() || raw as isize == -1 {
+            return Ok(());
+        }
+        set_handle_information(handle, HandleFlags::INHERIT, HandleFlags::from_bits(0))
+    }
+
+    clear_inherit(std::io::stdin())?;
+    clear_inherit(std::io::stdout())?;
+    clear_inherit(std::io::stderr())
 }
 
 #[cfg(unix)]
