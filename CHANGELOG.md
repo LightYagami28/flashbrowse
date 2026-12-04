@@ -4,6 +4,18 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Fixed
+- `flashbrowse setup` could not honour `FLASHBROWSE_CHROME_VERSION`. The pinned
+  version was looked up in the `versions[]` array of the Chrome-for-Testing
+  channel document, which publishes `channels` only. The pin is now resolved
+  from the full version list, and the unpinned path still reads the small
+  channel document.
+- The CI workflow file was invalid YAML: the Firefox provisioning step's
+  `run:` value was a plain scalar containing `encoding: "utf8"`, and a colon
+  followed by a space ends a plain scalar. GitHub rejected the workflow before
+  any job could start. The step is now a literal block scalar and the command
+  is unchanged.
+
 ## [1.7.0] - 2026-12-03
 
 ### Added
