@@ -6,4 +6,5 @@
 //! internally, because each test binary compiles this file separately and only
 //! uses part of it.
 
+pub mod fault_server;
 pub mod pdf_inspect;
