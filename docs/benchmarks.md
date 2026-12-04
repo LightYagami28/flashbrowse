@@ -244,58 +244,61 @@ different iteration counts against the same `v15` fixture suite.
 
 #### v1.7.0 release reliability soaks
 
-These two reports were regenerated after the cross-origin iframe `select` fix,
-because the earlier pair recorded a superseded binary. The re-run happened on
-2026-12-03 and 2026-12-04 (`startedAt` 2026-12-03T23:56:53Z for Chrome and
-2026-12-04T00:26:56Z for Firefox): the 30-minute `v15` fixture soak ran
-sequentially for each engine with the same final `flashbrowse 1.7.0` binary
-(`c484fa3f58faa84793484c5ef6020bd5d4bb61330c119a0ae033cf5016ae3bf5`). The two
-runs did not overlap (Firefox started seconds after the Chrome run ended), and
-nothing else was started while either was running. These are reliability checks,
-not a matched performance benchmark. The `v15` suite hosted its own local
-fixture server and exercised the tool surface; the JSON `urls` field retains an
-unused default `https://example.com` value and does not mean that page was
-visited.
+These two reports were produced on 2026-12-04 (`startedAt`
+2026-12-04T09:05:28Z for Chrome and 2026-12-04T09:35:37Z for Firefox): the
+30-minute `v15` fixture soak ran sequentially for each engine against the
+published `flashbrowse 1.7.0` release binary
+(`0572ffc45e099242adb8707e5cfb76de55c89251cd3adf39552d049a78711685`). The two
+runs did not overlap (Firefox started after the Chrome run ended), and nothing
+else was started while either was running. These are reliability checks, not a
+matched performance benchmark. The `v15` suite hosted its own local fixture
+server and exercised the tool surface; the JSON `urls` field retains an unused
+default `https://example.com` value and does not mean that page was visited.
 
 What the retained reports prove: binary path, version and SHA-256, suite name,
 browser version, host, load averages at start and end, start time, duration,
 call and error counts, latency percentiles and drift, RSS, and the
 managed-process count at exit. Every value in the table below comes from the
 JSON, including the browser and host columns. The recorded SHA-256 is the
-binary built from this working tree. That tree is staged and not yet committed,
-so the reports are not reproducible from a commit until it is.
+published release asset, and the reports are committed in `83c44ca`, so they
+are reproducible from a commit.
 
 What they do not prove: they are reliability evidence from a working desktop,
-not an idle-machine benchmark. The recorded load averages were 1.64 / 7.55 /
-9.88 at Chrome start, falling to 1.28 / 1.68 / 2.57 at its end, and 1.28 / 1.68
-/ 2.57 at Firefox start, rising to 4.80 / 4.29 / 4.55 at its end. The Chrome run
-was therefore much quieter than the superseded pair, and its latency figures are
-the better ones to read. The load climbed during the Firefox run; the cause was
-not traced during this run. Both runs finished on an 8-CPU host and recorded 0
-errors. They also do not establish live-site accuracy, cross-platform behavior,
-or a matched performance comparison between the two engines.
+not an idle-machine benchmark. The recorded load averages were 2.73 / 9.93 /
+11.63 at Chrome start, falling to 2.16 / 2.16 / 3.76 at its end, and 2.23 / 2.17
+/ 3.75 at Firefox start, rising to 2.63 / 2.72 / 2.51 at its end. The Chrome run
+therefore started on a loaded machine, with a 15-minute average of 11.63, and
+quieted down; the Firefox run stayed between 2.2 and 2.7 throughout. Both runs
+finished on an 8-CPU host and recorded 0 errors. They also do not establish
+live-site accuracy, cross-platform behavior, or a matched performance comparison
+between the two engines.
 
 Both reports record `managed_browser_processes_end: 0`, and an independent
 process scan after each run found no remaining flashbrowse-managed browser.
 
 | Engine | Browser | Duration | Calls | Errors | Latency drift gate | flashbrowse memory gate | Managed processes at exit | Report |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| Chrome | Google Chrome 147.0.7727.116 | 1,801 s | 5,299 | 0 | 0.941x | 1.017x, pass (+184 kB) | 0 | [`soak-v1.7.0-chrome.json`](../eval/results/soak-v1.7.0-chrome.json) |
-| Firefox | Mozilla Firefox 161.0 | 1,803 s | 8,179 | 0 | 0.917x | 1.028x, pass (+316 kB) | 0 | [`soak-v1.7.0-firefox.json`](../eval/results/soak-v1.7.0-firefox.json) |
+| Chrome | Google Chrome 147.0.7727.116 | 1,806 s | 5,469 | 0 | 1.063x | 1.013x, pass (+138 kB) | 0 | [`soak-v1.7.0-chrome.json`](../eval/results/soak-v1.7.0-chrome.json) |
+| Firefox | Mozilla Firefox 161.0 | 1,806 s | 8,049 | 0 | 1.061x | 1.028x, pass (+306 kB) | 0 | [`soak-v1.7.0-firefox.json`](../eval/results/soak-v1.7.0-firefox.json) |
+
+Overall latency across every tool: Chrome p50 33 ms, p95 1,367 ms, max 1,782 ms;
+Firefox p50 48 ms, p95 1,386 ms, max 3,113 ms. flashbrowse's own RSS moved from
+10,164 kB to 10,732 kB on Chrome and from 10,692 kB to 11,372 kB on Firefox.
 
 Memory observations: both runs passed the flashbrowse leak gate. Chrome ended at
-1.017x of its steady-state baseline (+184 kB) with a +611 kB/h slope
-(`trend_r2` 0.751), projecting 11,387 kB after one hour against a 10,592 kB
-baseline. Firefox ended at 1.028x (+316 kB) with a +616 kB/h slope
-(`trend_r2` 0.246), projecting 12,168 kB against an 11,236 kB baseline. Neither
-trend is significant: both `r2` values are below the 0.8 the trend gate requires,
-and both projections sit far under the 1.5x threshold. The Chrome fit is
-noticeably tighter than the Firefox one, so its slope is the one to watch on a
-longer run even though the gate passes. The gate evaluates a 435 to 436 second
-window, so a slope on its own is not a leak verdict. Separately, the managed
-Firefox process grew from 498,920 kB to 551,540 kB across the run, while the
-managed Chrome process fell from 1,301,520 kB to 1,255,612 kB. Browser RSS is
-recorded but does not gate the soak.
+1.013x of its steady-state baseline (+138 kB) with a +415 kB/h slope
+(`trend_r2` 0.662), projecting 11,129 kB after one hour against a 10,576 kB
+baseline. Firefox ended at 1.028x (+306 kB) with a +900 kB/h slope
+(`trend_r2` 0.845), projecting 12,272 kB against an 11,066 kB baseline. Neither
+run failed the trend gate: Chrome's `r2` of 0.662 is below the 0.8 the gate
+needs before a slope counts as a trend, and Firefox's `r2` of 0.845 is above it,
+so its +900 kB/h slope does count, but its projection of 12,272 kB is far under
+the 1.5x threshold of 16,599 kB. The Firefox slope is the one to watch on a
+longer run even though the gate passes. The gate evaluates a 437 second window,
+so a slope on its own is not a leak verdict. Separately, the managed Firefox
+process grew from 497,916 kB to 738,324 kB across the run, while the managed
+Chrome process fell from 1,309,460 kB to 1,260,732 kB. Browser RSS is recorded
+but does not gate the soak.
 
 The report process counts use argv matches for managed profile names. See the
 JSON reports for the full timelines, RSS, and error details.
@@ -321,8 +324,9 @@ selects an option, then asserts the mark count did not drift, the selection
 landed, the last tenth of the rounds is not three times slower than the first
 tenth, and no browser context leaked.
 
-Measured on 2026-12-03 at 200 rounds per engine, run one after the other, on the
-same final binary as the release soaks above:
+Measured on 2026-12-03 at 200 rounds per engine, run one after the other, on an
+earlier build that is not the published 1.7.0 release binary, so this table is
+not release evidence for the published binary:
 
 | Engine | Rounds | Wall clock | Marks per capture | Contexts leaked |
 |---|---:|---:|---:|---:|
@@ -340,10 +344,10 @@ engines share most directly:
 
 | Engine | Calls | p50 | p95 | max |
 |---|---:|---:|---:|---:|
-| Chrome | 445 | 1,370 ms | 1,447 ms | 1,682 ms |
-| Firefox | 687 | 1,377 ms | 1,487 ms | 3,030 ms |
+| Chrome | 449 | 1,355 ms | 1,446 ms | 1,782 ms |
+| Firefox | 661 | 1,396 ms | 1,506 ms | 3,113 ms |
 
-The two p50 values are 7 ms apart. The soak drives one long-lived MCP session
+The two p50 values are 41 ms apart. The soak drives one long-lived MCP session
 and `browser_open` reuses a connected session rather than launching a browser,
 so this measures navigation and settle, not startup. Firefox's higher `max` is
 consistent with a session relaunch during that run.

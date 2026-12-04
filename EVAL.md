@@ -116,8 +116,10 @@ without a single tool call is recorded as `no_tool_calls` (a dry run as
 whose criteria failed is still a real failure and keeps its own category. The
 historical numbers in this table predate that rule and would be lower under it.
 The
-live runs below cover one free tool-calling model (`nvidia/nemotron-3.5-super-vl:free`);
-additional frontier models can be added with the same runner command.
+live runs in this section cover one free tool-calling model
+(`nvidia/nemotron-3.5-super-vl:free`) through the harness loop. A frontier model
+measured as a real agent on a separate runner, and therefore not comparable, is
+recorded in WP6.
 
 ### Withdrawn dump-arm task scores
 
@@ -158,6 +160,70 @@ tool set, separate CLI dump observations for some arms, and an asymmetric
 Playwright action surface. Its task scores are omitted because they are not
 comparable and some action IDs were not grounded in the live session.
 
+## WP6: Frontier agent route (MiniMax Code driving flashbrowse as a real agent)
+
+Measured 2026-12-04 (UTC) on the same machine against `flashbrowse 1.7.0`
+(git `88d41bc`, `target/release/flashbrowse`
+`sha256: a924bd2bfbfd026679c02ba42281d5113eda9f9ed59b336ccb8d762e22968108`,
+Chrome `/usr/bin/google-chrome-stable` `147.0.7727.116`).
+
+The model is a frontier tool-calling model (`gpt-6-luna`, reasoning effort `xhigh`)
+run as a real agent by MiniMax Code (`mcode exec`), not through the
+`eval/lib/llm.js` chat-completions loop. `eval/run-mcode.mjs` owns the flashbrowse
+MCP process, exposes it to the agent through `eval/lib/mcode-mcp-bridge.mjs` over a
+UNIX socket, and scores the same live session afterwards with
+`eval/lib/success-mcp.js`. No API key is used or stored: the model is reached
+through the operator's existing MiniMax Code OAuth provider.
+
+These numbers are **not comparable** to the WP5 arms: different model, different
+runtime, and a different prompt (the agent opens the page itself and answers with a
+JSON verdict). The artifacts carry `runner: "mcode-exec"` and
+`comparable_to_harness_arms: false`.
+
+| Suite | Tasks | Pass | Criteria met | Tool calls | Tool errors | Violations | In tokens | Out tokens | p50 ms | p95 ms | Artifact |
+|-------|-------|------|--------------|------------|-------------|------------|-----------|------------|--------|--------|----------|
+| `tasks/pilot` | 10 | **10/10** | 10/10 | 13 | 0 | 0 | 183,408 | 1,292 | 15,634 | 18,673 | [`pilot-mcode-agent.json`](eval/results/pilot-mcode-agent.json) |
+| `tasks/capabilities` | 7 | **7/7** | 7/7 | 27 | 0 | 0 | 190,890 | 1,707 | 20,584 | 41,489 | [`capabilities-mcode-agent.json`](eval/results/capabilities-mcode-agent.json) |
+
+All 17 runs connected to the relay (`mcp_clients=1`), exited `mcode` with code `0`,
+left no managed browser processes, and reported token usage
+(`usage_includes_cache_read: true`, so input totals include cache reads). Across the
+two suites the agent used 8 distinct flashbrowse tools: `browser_open`,
+`browser_act`, `browser_fill_form`, `browser_tabs`, `browser_wait_for`,
+`browser_console`, `browser_network` and `browser_screenshot`.
+
+Scoring rules for this route:
+
+- a run passes only when the success criteria hold, at least one flashbrowse tool
+  call was made, no violation was recorded, the runner deadline was not hit, and
+  `mcode exec` exited `0`;
+- `browser_evaluate` is forbidden to the agent, mirroring the harness's
+  `DEFAULT_EXCLUDED_TOOLS`;
+- any tool call outside the exposed flashbrowse set is a violation. The MiniMax Code
+  runtime also exposes its own `mcode-browser` MCP tools to the agent, and every such
+  call is recorded in `non_flashbrowse_tools` and fails the run. None occurred in
+  these 17 runs.
+
+Reproduce, one suite at a time (runs are sequential by design):
+
+```sh
+cd eval
+node with-fixtures.mjs -- node run-mcode.mjs --tasks tasks/pilot --out results/pilot-mcode-agent.json
+node with-fixtures.mjs -- node run-mcode.mjs --tasks tasks/capabilities --out results/capabilities-mcode-agent.json
+```
+
+The agent needs the bridge registered once as a MiniMax Code MCP server named
+`flashbrowse-eval` (stdio, `node eval/lib/mcode-mcp-bridge.mjs`, env
+`FLASHBROWSE_MCP_RELAY_SOCKET`); the runner fails with a clear message when the
+agent never connects. Two provider constraints are baked into the runner: the model
+id must be fully qualified (`custom_provider:openai-codex/gpt-6-luna`), and
+`--output-schema` is rejected by the Codex responses API, so the verdict is
+requested in the prompt and parsed from the final message (`--output-schema` stays
+available as an opt-in flag for providers that support it).
+
+Unit tests for the relay, the bridge, and the stream and verdict parsers:
+`(cd eval && node --test tests/*.test.mjs)` (`38` pass).
+
 ## Artifacts
 
 - [`eval/results/fidelity-report.json`](eval/results/fidelity-report.json)
@@ -174,6 +240,8 @@ comparable and some action IDs were not grounded in the live session.
 - [`eval/results/v1.6.1-capabilities-nemotron-arm-a.json`](eval/results/v1.6.1-capabilities-nemotron-arm-a.json)
 - [`eval/results/v1.6.1-capabilities-nemotron-arm-e.json`](eval/results/v1.6.1-capabilities-nemotron-arm-e.json)
 - [`eval/results/v1.6.1-fill-form-minimal-nemotron-arm-a.json`](eval/results/v1.6.1-fill-form-minimal-nemotron-arm-a.json)
+- [`eval/results/pilot-mcode-agent.json`](eval/results/pilot-mcode-agent.json)
+- [`eval/results/capabilities-mcode-agent.json`](eval/results/capabilities-mcode-agent.json)
 - [`eval/results/soak-smoke.json`](eval/results/soak-smoke.json)
 - [`eval/results/pilot-nemotron-arm-a.json`](eval/results/pilot-nemotron-arm-a.json)
 - [`eval/results/pilot-nemotron-arm-e.json`](eval/results/pilot-nemotron-arm-e.json)

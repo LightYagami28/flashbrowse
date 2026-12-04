@@ -190,31 +190,30 @@ measurement, so it does not claim a measured release-to-release size reduction.
 See [release notes](https://github.com/nhrbuilds/flashbrowse/blob/main/CHANGELOG.md)
 and [release checks](https://github.com/nhrbuilds/flashbrowse/blob/main/RELEASE.md).
 
-## What changed in v1.6.0
+## What changed in v1.7.0
 
-- PDF export uses the same faithful-render preparation as
-  `browser_screenshot`. It attempts to re-request images and CSS webfonts
-  blocked during page load, then waits up to `timeout_ms` for network, image,
-  and font readiness before printing. Integration coverage includes a
-  cross-origin stylesheet with a signed font URL. Recovery is best-effort for
-  each page; unsupported font-loading patterns or unavailable resources can
-  still leave fallback fonts or missing images. Previously an `agent-default`
-  export embedded no images and never waited for webfonts.
-- `browser_pdf` gains paper size and margins (`paper_width`, `paper_height`,
-  `margin_*`, in inches) and `prefer_css_page_size`, defaulting to US Letter
-  with 1 cm margins. Only readiness polling is bounded by `timeout_ms`, after
-  resource and lazy-content preparation; preparation time is additional. If
-  the polling deadline expires, capture proceeds on a best-effort basis. MCP's
-  120-second `tools/call` deadline covers execution; after a timed-out capture
-  is aborted, recovery waits up to 16 seconds for policy restoration, and
-  context cleanup can add more time before an error reply.
-- PDF preparation handles documents without an HTML body and restores the
-  page's original scroll position.
-- Screenshots also wait for font readiness; they previously checked network and
-  images only.
-- Version 1.5.1 fixed network request/response ordering so HTTP failures stay
-  visible in `browser_network` during request bursts, and reorganized the
-  source tree into smaller modules with dedicated guides.
+- **Firefox became a first-class engine.** `--engine firefox` (or
+  `FLASHBROWSE_ENGINE=firefox`) drives a managed headless Firefox over
+  native WebDriver BiDi, with no geckodriver and no second browser binary to
+  install by hand. The whole action set is wired: open, act, fill_form,
+  select, drag_and_drop, upload_files, wait_for, navigation, screenshots and
+  PDF export, tabs and popups, isolated browser contexts, console and network
+  logs, route mocking, emulation, permissions, native dialogs, storage state,
+  and persistent detach and re-attach. Chrome over CDP stays the default.
+- **Set-of-marks screenshots.** `browser_screenshot` accepts `marks: true` and
+  returns a PNG with a numbered tag drawn on every action id that intersects
+  the capture, plus the list of those marks. The numbers are the `action_id`
+  values `browser_act` accepts, so a vision model can act on what it sees.
+  Labels are composited after the capture, so the page, the accessibility
+  tree, and later screenshots are untouched.
+- **Framework comboboxes.** `select` now drives `role="combobox"` controls
+  and wrappers around them, including options inside open shadow roots and
+  comboboxes that only render options after typing. A text that matches no
+  option is an error, not a silent no-op.
+- **Evidence.** Paired 30-minute Chrome and Firefox soaks ran against the
+  published binary with 0 errors on both engines and the leak gate passed.
+  Those are reliability runs. They are not a matched accuracy or performance
+  benchmark, and the README says so wherever it reports them.
 
 The [usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
 describes the supported browser and MCP features. The [benchmark report](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/benchmarks.md) separates historical
@@ -267,19 +266,64 @@ for module responsibilities and change entry points.
   retained in [docs/benchmarks.md](docs/benchmarks.md). They are not a matched
   performance or live-site accuracy benchmark.
 
-### Good contributor areas
+## Roadmap
+
+Working plan for the tool itself, not a release promise. Only the next minor
+release is listed here; documentation is not on this list, it ships with the
+release that carries the change.
+
+### Maintainer roadmap
+
+**1.8.0 (minor release, new capability)**
+
+- **Cross-site iframes become addressable.** Their content is missing from the
+  tree today, so nothing inside them has an action id. Ship the full Chrome
+  for Testing install as a managed option too, because the managed
+  `chrome-headless-shell` cannot put a cross-site frame in another process and
+  the feature would otherwise be reachable only in CI.
+- **Coordinate mouse input.** Canvas, WebGL, video players and custom-drawn
+  widgets have no accessibility node, so there is nothing to act on. A mouse
+  tool with click, double click, right click, move, down, up, drag and wheel
+  at viewport coordinates lets an agent act on what a marked screenshot shows.
+- **Stable targeting.** Accept a CSS selector or a role and name as a target
+  alongside action ids, generate a locator for an element, and search the
+  current tree for text or a pattern so locating an element does not need the
+  whole tree. Ambiguous matches must be an error, never a silent first pick.
+- **Opt-in geometry and depth in the snapshot.** Per-node bounding boxes and a
+  depth limit, both off by default so tree size and latency stay as they are.
+- **Cookie and web storage operations.** List, read, set, delete and clear
+  cookies, `localStorage` and `sessionStorage`, next to the existing
+  whole-state import and export.
+- **Verification tools.** Read-only checks for element visible by role and
+  name, text visible, and value, so an agent can confirm an outcome without
+  re-reading a tree.
+- **Media, offline and touch emulation.** Color scheme, reduced motion and
+  forced colors, an offline network state, and touch emulation with a tap
+  action for mobile sites.
+
+Not planned for 1.8.0: video recording, tracing and action recording,
+arbitrary server-side code execution, and a device descriptor registry.
+
+### Contributor roadmap
 
 - Add small HTML fixtures and focused regression coverage for dialogs, popups,
   file transfer, storage isolation, shadow roots, and form interactions.
+- Extend fault injection beyond the Ubuntu select tab to macOS and Windows,
+  and to the transport itself: a read that never answers, a browser that dies
+  mid-session, a server that truncates a response.
+- Add an expected accessibility tree snapshot corpus, so a contributor can
+  assert tree fidelity without capturing a baseline first.
+- Add Firefox-specific fixtures for the BiDi quirks that Chrome hides, such as
+  shadow root visibility and native dialogs.
 - Improve user documentation, runnable examples, and MCP setup recipes. Check
   commands and schemas against the current CLI and MCP tool definitions.
 - Improve cross-platform CI reliability and test-server portability.
 - Improve benchmark and soak report readability without changing settle
   conditions or tree-compression behavior.
 
-Shared browser recovery, the settle loop, compressor semantics, and release
-performance gates are architecture-sensitive. Please open an issue before
-making broad changes in those areas. See
+Shared browser recovery, the settle loop, compressor semantics, the CDP
+transport, and the release performance gates are architecture-sensitive.
+Please open an issue before making broad changes in those areas. See
 [contribution requirements](https://github.com/nhrbuilds/flashbrowse/blob/main/CONTRIBUTING.md)
 for test and report expectations.
 
@@ -304,8 +348,8 @@ not interpret them as proof that every workload improved.
 | Corrected v1.6.0 local 30-minute soak on Linux ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-corrected-30min.json)) | 5,249 calls, 0 errors, drift 0.971x, flashbrowse RSS 9,952 to 9,944 kB |
 | v1.6.0 warm open, 15 pages x 30 opens | p50 487 ms, 0 errors, no unstable pages |
 | v1.6.0 fidelity, fixture and `example.com` | 0 missing text, 93.2% / 90.4% tree reduction |
-| v1.7.0 Chrome 30-minute `v15` soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.7.0-chrome.json)) | 5,503 calls, 0 errors, drift 1.000x, leak gate passed |
-| v1.7.0 Firefox 30-minute `v15` soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.7.0-firefox.json)) | 8,124 calls, 0 errors, drift 0.918x, leak gate passed |
+| v1.7.0 Chrome 30-minute `v15` soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.7.0-chrome.json)) | 5,469 calls, 0 errors, drift 1.063x, leak gate passed |
+| v1.7.0 Firefox 30-minute `v15` soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.7.0-firefox.json)) | 8,049 calls, 0 errors, drift 1.061x, leak gate passed |
 
 Except for the two v1.7.0 rows above and the corrected-source run described
 below, these are historical observations associated with v1.6.0 builds. The
@@ -363,21 +407,22 @@ with 0 failures and 0 dependency skips under `FLASHBROWSE_REQUIRE_TEST_DEPS=1`. 
 back from the page, because a successful exit code is not proof the option
 changed; every new test fails against the code it fixes.
 
-The workspace suite stands at 392 tests, with 0 failures and 1 intentionally
-ignored CDP documentation example, under `FLASHBROWSE_REQUIRE_TEST_DEPS=1` and
-`FLASHBROWSE_REQUIRE_FIREFOX=1` so no browser suite can silently skip. The
-v1.7.0 work contributes: set-of-marks geometry and compositing (12 unit, 8 Chrome
-integration, 1 Firefox, 1 MCP end-to-end), framework combobox `select` (12
-Chrome integration, 2 Firefox), transport fault injection (4), page-level fault
+The workspace suite stands at 396 passing tests, with 0 failures and 1
+intentionally ignored CDP documentation example, under
+`FLASHBROWSE_REQUIRE_TEST_DEPS=1` and `FLASHBROWSE_REQUIRE_FIREFOX=1` so no
+browser suite can silently skip. That total was re-measured on 2026-12-04
+against Chrome 147.0.7727.116 and Firefox 161.0, with no environment skip lines.
+The v1.7.0 work contributes: set-of-marks geometry and compositing (12 unit, 8
+Chrome integration, 1 Firefox, 1 MCP end-to-end), framework combobox `select`
+(12 Chrome integration, 2 Firefox), transport fault injection (4), page-level fault
 injection (3), isolated context cleanup and its verification branches (6), 5 MCP
 deadline and override tests, 1 `select_tab` context-ownership regression test, 1
 key-event test, and a sustained marks-and-select feature soak (1 Chrome, 1
-Firefox). Six tests were added after that count: a browser-level contenteditable
-guard (1), a `bench` smoke test (1), cross-origin in-process iframe `select` and
-`click` (2), and the two locked limitations, closed shadow root and
-out-of-process frame (2). The remainder over the 274-test v1.6.0 baseline is the
-Firefox BiDi engine suites. Formatting and Clippy pass, and `cd eval && npm test`
-passes 31 of 31.
+Firefox). Six further tests cover a browser-level contenteditable guard (1), a
+`bench` smoke test (1), cross-origin in-process iframe `select` and `click` (2),
+and the two locked limitations, closed shadow root and out-of-process frame
+(2). The remainder over the 274-test v1.6.0 baseline is the Firefox BiDi engine
+suites. Formatting and Clippy pass, and `cd eval && npm test` passes 31 of 31.
 
 ### Firefox BiDi measurements
 

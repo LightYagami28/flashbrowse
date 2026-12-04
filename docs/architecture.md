@@ -65,7 +65,9 @@ session. The inherent methods are grouped by purpose:
 | `session/navigation.rs` | Open, history navigation, waiting, and settle decisions |
 | `session/actions.rs` | Accessibility tree refresh and click, fill, select, key, and scroll actions |
 | `session/tabs.rs` | Tabs, popups, isolated contexts, and live resource policy changes |
-| `session/storage.rs` | Cookies, local storage, uploads, and download state |
+| `session/storage.rs` | Whole-state cookie and local storage export and import, uploads, and download state |
+| `session/select.rs` | Native and framework combobox `select`, with its page scripts in `session/select_scripts.rs` |
+| `session/tests.rs` | Session-level unit tests |
 | `session/capture.rs` | Markdown, screenshots, emulation, permissions, and PDF output |
 | `session/observability.rs` | Console, network, headers, and route operations |
 | `session/settling.rs` | Shared network activity tracking and settle helpers |
@@ -83,6 +85,24 @@ Compression has two important correctness constraints: retain every visible
 text value at least once, and assign output in document order rather than
 Chromium's breadth-first AX array order. Do not trade either guarantee for
 smaller output or faster settling.
+
+### Other core modules
+
+| Module | Responsibility |
+|---|---|
+| `driver/` | The engine seam: `BrowserDriver` with `CdpDriver` and `BiDiDriver`, per-frame sessions for out-of-process iframes, and the Firefox tree extractors `bidi_ax.js` and `bidi_closed_shadow.js` |
+| `actions/` | Shared action helpers: `click.rs`, `fill.rs`, `keys.rs`, `scroll.rs` |
+| `engine.rs` | Engine selection and engine-neutral types |
+| `marks.rs` | Set-of-marks geometry and PNG label compositing |
+| `markdown.rs` | Markdown extraction for `browser_extract_markdown` |
+| `interceptor.rs` | Resource blocking: trackers, fonts, and images, plus audio and video in `text-only` |
+| `resource_policy.rs` | `ResourcePolicy` parsing and precedence |
+| `url_norm.rs` | Scheme-less URL resolution for `open`, `dump`, `bench`, and MCP `browser_open` |
+| `paths.rs` | Cache, session, and file-root paths |
+| `observability.rs`, `observability_session/` | Operation metrics and per-session console, network, and route state |
+
+Unit tests live beside their component or in a sibling `tests.rs` module, for
+example `session/tests.rs` and `tree/compressor/tests.rs`.
 
 ### MCP server and tools
 

@@ -22,6 +22,9 @@
 - [ ] Update README benchmark claims only when the supporting per-engine
       reports and host/browser details are retained.
 - [ ] Bump `workspace.package.version` in `Cargo.toml` and `CHANGELOG.md` with date + highlights
+- [ ] Confirm the `## [X.Y.Z]` section of `CHANGELOG.md` is not empty:
+      `release.yml` extracts that section as the release body and fails the
+      publish job when the body is empty (`test -s RELEASE_BODY.md`).
 - [ ] One clean-VM smoke: `curl -fsSL .../install.sh | sh` → `flashbrowse setup` → `flashbrowse open https://example.com` → `flashbrowse mcp` ping
 - [ ] `flashbrowse doctor` passes on the clean VM
 
@@ -47,12 +50,23 @@
   software. The workflow uses its packaged browser rather than downloading
   CFT for Linux.
 - On macOS and Windows, resolve the exact Chrome-for-Testing stable version
-  from Google's `last-known-good-versions.json` metadata, restore the
+  from Google's `last-known-good-versions-with-downloads.json` metadata, which
+  also carries the full Chrome download URL for the platform, restore the
   platform's managed browser directory from `actions/cache` keyed by
   `chrome-<os>-<version>` (`~/.cache/flashbrowse/chrome` on macOS and
   `~/AppData/Local/flashbrowse/chrome` on Windows), run `flashbrowse setup`,
   and save the cache on a miss. `FLASHBROWSE_PREFER_MANAGED` is enabled only
   on these platforms.
+- After the workspace suite, those two platforms also run one test against the
+  full Chrome-for-Testing build of the same pinned version: the workflow
+  downloads and unpacks it (`Provision full Chrome (out-of-process iframe
+  test)`), runs `cargo test -p flashbrowse-core --test select_limitations`
+  with `CHROME_PATH` set to that binary (`Out-of-process iframe test (full
+  Chrome)`), and removes the copy afterwards (`Remove the full Chrome copy`).
+  The reason is that the managed `chrome-headless-shell` has no renderer
+  process separation, so there a cross-site frame stays in the parent process and
+  the out-of-process premise of that assertion cannot hold. The Ubuntu leg
+  already runs the full system Chrome and asserts it there.
 
 The Ubuntu build job runs one blocking `flashbrowse doctor --json` launch and
 uploads its JSON report even when doctor fails. The Ubuntu soak job runs the

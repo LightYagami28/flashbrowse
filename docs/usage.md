@@ -338,14 +338,16 @@ archive from GitHub Releases and replaces the running executable in place. Pass
 ## `flashbrowse doctor`
 
 Pre-flight diagnostics for agents and CI: Chromium presence and version,
-managed-Chrome install, cache-dir writability, free temp space, available
-memory, stored sessions, and orphaned browser processes. Exits `1` if a
-blocking check fails.
+Firefox presence and version, managed-Chrome install, cache-dir writability,
+free temp space, available memory, stored sessions, and orphaned browser
+processes. Exits `1` if a blocking check fails.
 
 The Chromium check launches and shuts down a real browser session, then runs the
 browser's `--version` probe and requires both steps to succeed. This catches a
 browser binary that prints a version but cannot start because a shared library
-is missing.
+is missing. The Firefox check does the same with a real WebDriver BiDi session:
+a Firefox that cannot report its version is a failure, and a Firefox that is not
+found is reported as optional unless `--engine firefox` is selected.
 
 ```text
 flashbrowse doctor
