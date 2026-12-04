@@ -240,3 +240,28 @@ pub fn kill_pid(pid: u32) {
         let _ = pid;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unrelated live process (a pid read from a stale or tampered session
+    /// file) must not be taken for Chrome, or `close` would kill it.
+    #[cfg(windows)]
+    #[test]
+    fn unrelated_windows_process_is_not_chrome() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let pid = child.id();
+        let alive = pid_alive(pid);
+        let chrome = pid_belongs_to_chrome(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(alive, "spawned ping should be alive");
+        assert!(!chrome, "ping.exe must not be treated as Chrome");
+        assert!(!pid_alive(pid), "killed ping should be gone");
+    }
+}
