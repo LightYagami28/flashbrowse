@@ -17,6 +17,7 @@ futures-util = { workspace = true }
 tempfile = "3.27"
 
 [dev-dependencies]
+flashbrowse-bidi = { path = "../flashbrowse-bidi" }
 flashbrowse-cdp = { path = "../flashbrowse-cdp", features = ["test-support"] }
 flashbrowse-core = { path = "../flashbrowse-core" }
 

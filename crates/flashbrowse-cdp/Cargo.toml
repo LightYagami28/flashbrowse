@@ -31,6 +31,11 @@ test-support = []
 
 [dev-dependencies]
 anyhow = { workspace = true }
+# The integration tests drive a real runtime and a real pipe, so the default
+# features are enough. `test-util` was tried for the CALL_TIMEOUT test and
+# removed: `CdpClient::send` runs on this crate's own global runtime, so a
+# paused test clock never reached its timer and the test still took 15 s.
+tokio = { workspace = true }
 # This crate's own integration tests (`tests/cdp_connection.rs`) use
 # `test_support`, so the feature has to be on for them too. Depending on
 # itself here enables it for the test build only. Without this, feature

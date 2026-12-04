@@ -3,11 +3,27 @@ name = "flashbrowse-bidi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Firefox WebDriver BiDi driver (experimental groundwork for flashbrowse)"
+repository.workspace = true
+description = "Firefox WebDriver BiDi driver for flashbrowse"
 
 [dependencies]
+dashmap = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
 which = { workspace = true }
+
+# Safe process-group signaling for owned Firefox trees.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
 
 [lints]
 workspace = true
