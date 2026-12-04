@@ -20,7 +20,7 @@
 //! action: a returned tree is not proof that the option changed. The no-match
 //! test is the negative control for the silent half of the bug.
 
-use flashbrowse_core::{BrowserSession, SessionConfig};
+use flashbrowse_core::{BrowserSession, CoreError, SessionConfig};
 
 /// A page with two options, so "did it change" is observable: `jp` is selected
 /// initially and `fr` is the target.
@@ -116,23 +116,34 @@ async fn select_changes_the_option_by_value() {
     session.shutdown().await;
 }
 
-/// A text that matches no option must leave the element alone.
+/// A text that matches no option must report an error and leave the element
+/// alone.
 ///
 /// This is the negative control for the encoding bug: with the double-encoded
 /// argument, `"France"` matched nothing and the value silently stayed `jp`.
-/// A test that only checked "did not error" would have passed then too.
+/// The caller has to be able to tell that from a success, so a no-match is an
+/// error rather than a silent `Ok`.
 #[tokio::test]
-async fn select_with_no_match_does_not_change_the_value() {
+async fn select_with_no_match_reports_an_error_and_changes_nothing() {
     if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut session = open_fixture().await;
     let id = combobox_id(session.last_tree());
 
-    session
+    let error = session
         .select(id, "Atlantis")
         .await
-        .expect("a no-match select is not an error");
+        .expect_err("a no-match select must be an error");
+    assert!(
+        matches!(error, CoreError::SelectNoMatch { .. }),
+        "expected SelectNoMatch, got {error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("France") && message.contains("Japan"),
+        "the error must list what was available: {message}"
+    );
 
     assert_eq!(
         current_value(&session).await,
@@ -164,13 +175,13 @@ async fn select_trims_whitespace_around_the_text() {
     session.shutdown().await;
 }
 
-/// A non-`<select>` target must not silently appear to work.
+/// A target that is neither a `<select>` nor a combobox must be refused.
 ///
 /// `select` on a button has no options, so the value cannot change. The action
-/// reports the failure through its tree rather than panicking, and the page
+/// reports it as an error instead of silently returning a tree, and the page
 /// must be untouched.
 #[tokio::test]
-async fn select_on_a_non_select_target_leaves_it_unchanged() {
+async fn select_on_a_non_combobox_target_is_refused_and_leaves_it_unchanged() {
     if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
@@ -194,11 +205,14 @@ async fn select_on_a_non_select_target_leaves_it_unchanged() {
         })
         .expect("a numbered Button");
 
-    // Not an error: the function reports `not-a-select` and the tree rebuilds.
-    session
+    let error = session
         .select(id, "Anything")
         .await
-        .expect("select on a non-select is reported, not fatal");
+        .expect_err("select on a button must be refused");
+    assert!(
+        matches!(error, CoreError::NotACombobox { .. }),
+        "expected NotACombobox, got {error:?}"
+    );
 
     let still_present = session
         .evaluate("document.getElementById('b').textContent")
