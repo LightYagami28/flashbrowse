@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>flashbrowse capability - dialog</title>
+  </head>
+  <body>
+    <h1>Native dialog fixture</h1>
+    <button id="prompt-btn" type="button">Enter code</button>
+    <p id="prompt-out"></p>
+    <script>
+      document.getElementById("prompt-btn").addEventListener("click", () => {
+        const value = window.prompt("Enter confirmation code:");
+        document.getElementById("prompt-out").textContent =
+          value === null ? "dismissed" : "accepted:" + value;
+      });
+    </script>
+  </body>
+</html>

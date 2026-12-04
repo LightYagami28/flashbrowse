@@ -1,0 +1,65 @@
+{
+  "metadata": {
+    "measured_at": "2026-12-01T08:30:36.689Z",
+    "git_commit": "1e50ba1",
+    "node_version": "v26.14.0",
+    "platform": "linux",
+    "arch": "x64",
+    "cpu_model": "Intel(R) Core(TM) i7-7700K CPU @ 4.20GHz",
+    "arm": "a",
+    "arm_description": "live MCP session (compressed nested tree, stateful multi-turn)",
+    "model": "nvidia/nemotron-3.5-super-vl:free",
+    "tool_set": "minimal",
+    "excluded_tools": [
+      "browser_evaluate"
+    ],
+    "exposed_tools": [
+      "browser_open",
+      "browser_act"
+    ],
+    "tool_schema_chars": 2133,
+    "dry_run": false,
+    "repeats": 1,
+    "max_turns": null,
+    "allow_stale_multi_turn": false,
+    "binary_path": "target/release/flashbrowse",
+    "binary_version": "flashbrowse 1.6.1",
+    "binary_sha256": "112e5294b930710cb270cb73a6d5e003eed9541abd2b734b6e9068d75ff2a80d",
+    "chrome_version": "/usr/bin/google-chrome-stable (Google Chrome 147.0.7727.116; session launch passed)"
+  },
+  "opts": {
+    "base": "http://127.0.0.1:8099",
+    "binary": "target/release/flashbrowse",
+    "tasksDir": "eval/tasks/capabilities/fill-form-batch.json",
+    "arm": "a",
+    "repeats": 1,
+    "out": "eval/results/v1.6.1-fill-form-minimal-nemotron-arm-a.json",
+    "dryRun": false,
+    "model": "nvidia/nemotron-3.5-super-vl:free",
+    "maxTurns": 8,
+    "maxTurnsExplicit": false,
+    "toolSet": "minimal",
+    "excludeTools": [
+      "browser_evaluate"
+    ],
+    "allowStaleMultiTurn": false
+  },
+  "runs": [
+    {
+      "task_id": "fill-form-batch",
+      "arm": "a",
+      "repeat": 0,
+      "success": true,
+      "turns": 6,
+      "tool_calls": 9,
+      "tool_errors": 3,
+      "input_tokens": 10753,
+      "output_tokens": 1681,
+      "observation_chars": 3829,
+      "tool_schema_chars": 2133,
+      "wall_ms": 54651,
+      "failure_category": null,
+      "failure_detail": null
+    }
+  ]
+}

@@ -18,6 +18,16 @@
 //! decision below removes a *duplicate*, never the only copy of the
 //! content.
 
+mod full;
+mod pruned;
+
+use full::compress_full;
+use pruned::compress_pruned;
+
+#[cfg(test)]
+#[path = "compressor/tests.rs"]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
 
 use flashbrowse_cdp::protocol::accessibility::{AXNode, AXValue};
@@ -258,14 +268,27 @@ fn ancestor_name_is_rendered(role: &str) -> bool {
         && !matches!(role, "rowgroup" | "none" | "presentation" | "rootwebarea")
 }
 
+/// Roles whose `AXNode.value` is rendered by [`ax_extras`] as `value="..."`.
+fn role_renders_value(role: &str) -> bool {
+    matches!(
+        role,
+        "textbox" | "searchbox" | "combobox" | "slider" | "spinbutton"
+    )
+}
+
 /// True when an ancestor within `depth` has a node value equal to `text`.
 ///
 /// Chromium exposes an input's value both as `AXNode.value` and as a
 /// `StaticText` child, so the text would be emitted twice (`value="Ada"` and
 /// `Text: Ada`).
+///
+/// Only ancestors whose role actually renders its value count. Chromium also
+/// sets `value` on a contenteditable container's generic node, which is never
+/// printed; treating that as a duplicate dropped the only copy of the text.
 fn ancestor_value_matches(
     parent_of: &HashMap<&str, &str>,
     index: &HashMap<&str, &AXNode>,
+    role_of: &HashMap<&str, String>,
     start: &str,
     text: &str,
     depth: usize,
@@ -281,14 +304,78 @@ fn ancestor_value_matches(
         let Some(node) = index.get(parent) else {
             return false;
         };
-        if let Some(value) = node.value.as_ref() {
-            if value.as_text().trim() == text {
-                return true;
+        let prole = role_of.get(parent).map(String::as_str).unwrap_or("");
+        if role_renders_value(prole) {
+            if let Some(value) = node.value.as_ref() {
+                if value.as_text().trim() == text {
+                    return true;
+                }
             }
         }
         cur = parent;
     }
     false
+}
+
+fn is_clickable_non_aria_role(role: &str) -> bool {
+    matches!(
+        role,
+        "generic"
+            | "genericcontainer"
+            | "none"
+            | "presentation"
+            | "group"
+            | "section"
+            | "paragraph"
+            | "image"
+    )
+}
+
+/// Collect `derive_name` parts and the `StaticText` node IDs they came from.
+fn derive_name_with_sources<'a>(
+    node_id: &str,
+    children_of: &HashMap<&str, Vec<&'a str>>,
+    index: &HashMap<&str, &'a AXNode>,
+) -> (String, Vec<&'a str>) {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    let mut sources: Vec<&'a str> = Vec::with_capacity(4);
+    let mut stack: Vec<&'a str> = children_of
+        .get(node_id)
+        .map(|v| v.to_vec())
+        .unwrap_or_default();
+    stack.reverse();
+    let mut visited: usize = 0;
+    while let Some(id) = stack.pop() {
+        visited = visited.saturating_add(1);
+        if visited > 64 {
+            break;
+        }
+        let Some(child) = index.get(id) else { continue };
+        if child.ignored {
+            continue;
+        }
+        let role = ax_role(child);
+        if ACTIONABLE_ROLES.contains(&role.as_str()) {
+            continue;
+        }
+        if role == "statictext" {
+            let text = ax_name(child);
+            if !text.is_empty() {
+                parts.push(text);
+                sources.push(id);
+                if parts.len() >= 6 {
+                    break;
+                }
+            }
+        } else if role != "inlinetextbox" {
+            if let Some(kids) = children_of.get(id) {
+                for k in kids.iter().rev() {
+                    stack.push(k);
+                }
+            }
+        }
+    }
+    (parts.join(" ").trim().to_string(), sources)
 }
 
 /// Derive a node's text from its descendants (Chromium leaves `name` empty
@@ -310,7 +397,7 @@ fn derive_name(
     stack.reverse();
     let mut visited: usize = 0;
     while let Some(id) = stack.pop() {
-        visited += 1;
+        visited = visited.saturating_add(1);
         if visited > 64 {
             break;
         }
@@ -419,7 +506,7 @@ fn collect_refs(
         if ACTIONABLE_ROLES.contains(&role) {
             if let Some(id) = id_of_node.get(*kid) {
                 parts.push(format!("[{id}]"));
-                *refs += 1;
+                *refs = refs.saturating_add(1);
             }
             // Do not descend: the link's own label is on its numbered line.
             continue;
@@ -439,7 +526,7 @@ fn collect_refs(
             id_of_node,
             parts,
             refs,
-            depth + 1,
+            depth.saturating_add(1),
         );
     }
 }
@@ -553,15 +640,87 @@ impl Default for CompressOptions {
     }
 }
 
-/// Ancestor count from the root (`RootWebArea` depth 0).
-fn node_depth(node_id: &str, parent_of: &HashMap<&str, &str>) -> usize {
-    let mut depth = 0usize;
-    let mut cur = node_id;
-    while let Some(parent) = parent_of.get(cur) {
-        depth += 1;
-        cur = parent;
+/// Memoize depths across parent walks. A path longer than the number of
+/// parent links revisits a node, so the input cannot be a forest.
+fn forest_depths<'a>(
+    nodes: &'a [AXNode],
+    parent_of: &HashMap<&'a str, &'a str>,
+) -> Option<HashMap<&'a str, usize>> {
+    let mut depths: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    let mut path = Vec::new();
+    for node in nodes {
+        let mut current = node.node_id.as_str();
+        let mut depth = loop {
+            if let Some(depth) = depths.get(current) {
+                break *depth;
+            }
+            let Some(&parent) = parent_of.get(current) else {
+                depths.insert(current, 0);
+                break 0;
+            };
+            if path.len() >= parent_of.len() {
+                return None;
+            }
+            path.push(current);
+            current = parent;
+        };
+        while let Some(id) = path.pop() {
+            depth = depth.checked_add(1)?;
+            depths.insert(id, depth);
+        }
     }
-    depth
+    Some(depths)
+}
+
+/// Roles the pruned renderer drops unconditionally, in every context.
+fn role_never_rendered_when_pruned(role: &str) -> bool {
+    role == "inlinetextbox"
+}
+
+/// Whether a duplicate `nodeId` can make tree ownership ambiguous.
+///
+/// Chromium reuses `nodeId` values for layout noise such as `InlineTextBox`:
+/// no `backendDOMNodeId`, no children, and dropped by the pruned renderer
+/// whatever its parent. Treating such a repeat as a corrupt link discarded the
+/// entire tree's action IDs, which silently disabled `browser_act` on ordinary
+/// pages while the raw text still looked fine.
+///
+/// A duplicate is only fatal when at least one colliding node can reach the
+/// output, so a genuinely ambiguous tree still falls back as before.
+fn has_ownership_breaking_duplicate(nodes: &[AXNode], prune: bool) -> bool {
+    let mut rendered_seen: HashMap<&str, bool> = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        let rendered = !node.ignored && !(prune && role_never_rendered_when_pruned(&ax_role(node)));
+        if let Some(&previous_rendered) = rendered_seen.get(node.node_id.as_str()) {
+            if previous_rendered || rendered {
+                return true;
+            }
+        }
+        rendered_seen.insert(node.node_id.as_str(), rendered);
+    }
+    false
+}
+
+/// Preserve the original text when invalid links make AX ownership ambiguous.
+fn render_unlinked_nodes(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap) {
+    tracing::warn!("invalid accessibility tree links; preserving nodes in input order");
+    let semantic = nodes
+        .iter()
+        .filter(|node| !node.ignored)
+        .map(|node| {
+            let role = ax_role(node);
+            SemanticNode {
+                action_id: None,
+                name: ax_name(node),
+                extras: ax_extras(node, &role),
+                level: ax_level(node),
+                node_id: node.node_id.clone(),
+                role,
+                depth: 0,
+            }
+        })
+        .collect();
+    (semantic, HashMap::new())
 }
 
 pub fn compress(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap) {
@@ -576,679 +735,4 @@ pub fn compress_with_options(
         return compress_full(nodes);
     }
     compress_pruned(nodes)
-}
-
-/// Full tree: every non-ignored node, document order, standard action IDs.
-fn compress_full(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap) {
-    let mut out: Vec<SemanticNode> = Vec::with_capacity(nodes.len());
-    let mut map: ActionMap = HashMap::new();
-    let mut next_id: u32 = 1;
-
-    let mut parent_of: HashMap<&str, &str> = HashMap::new();
-    let mut role_of: HashMap<&str, String> = HashMap::with_capacity(nodes.len());
-    let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut index: HashMap<&str, &AXNode> = HashMap::with_capacity(nodes.len());
-    for n in nodes {
-        role_of.insert(n.node_id.as_str(), ax_role(n));
-        index.insert(n.node_id.as_str(), n);
-        for child in &n.child_ids {
-            parent_of.insert(child.as_str(), n.node_id.as_str());
-            children_of
-                .entry(n.node_id.as_str())
-                .or_default()
-                .push(child.as_str());
-        }
-    }
-
-    let ordered = document_order(nodes, &children_of, &parent_of);
-
-    let mut id_of_node: HashMap<&str, u32> = HashMap::new();
-    for node in &ordered {
-        if node.ignored {
-            continue;
-        }
-        let role = role_of
-            .get(node.node_id.as_str())
-            .map(String::as_str)
-            .unwrap_or("");
-        if !ACTIONABLE_ROLES.contains(&role) {
-            continue;
-        }
-        if node.backend_node_id.is_none() {
-            continue;
-        }
-        let id = next_id;
-        next_id += 1;
-        map.insert(id, node.backend_node_id.expect("checked above"));
-        id_of_node.insert(node.node_id.as_str(), id);
-    }
-
-    for node in &ordered {
-        if node.ignored {
-            continue;
-        }
-        let role = role_of
-            .get(node.node_id.as_str())
-            .map(String::as_str)
-            .unwrap_or("");
-        let mut name = ax_name(node);
-        if name.is_empty() && derives_name_from_children(role) {
-            name = derive_name(node.node_id.as_str(), &children_of, &index);
-        }
-        let depth = node_depth(node.node_id.as_str(), &parent_of);
-        let extras = ax_extras(node, role);
-        if ACTIONABLE_ROLES.contains(&role) {
-            if let Some(&id) = id_of_node.get(node.node_id.as_str()) {
-                if name.is_empty() {
-                    name = "(unlabeled)".to_string();
-                }
-                out.push(SemanticNode {
-                    action_id: Some(id),
-                    role: role.to_string(),
-                    name,
-                    extras,
-                    level: ax_level(node),
-                    node_id: node.node_id.clone(),
-                    depth,
-                });
-                continue;
-            }
-        }
-        out.push(SemanticNode {
-            action_id: None,
-            level: ax_level(node),
-            role: role.to_string(),
-            name,
-            extras,
-            node_id: node.node_id.clone(),
-            depth,
-        });
-    }
-
-    (out, map)
-}
-
-fn compress_pruned(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap) {
-    let mut out: Vec<SemanticNode> = Vec::with_capacity(nodes.len() / 2);
-    let mut map: ActionMap = HashMap::new();
-    let mut next_id: u32 = 1;
-
-    // Indexes (single pass, no per-node re-computation in the hot loop).
-    let mut parent_of: HashMap<&str, &str> = HashMap::new();
-    let mut role_of: HashMap<&str, String> = HashMap::with_capacity(nodes.len());
-    let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut index: HashMap<&str, &AXNode> = HashMap::with_capacity(nodes.len());
-    for n in nodes {
-        role_of.insert(n.node_id.as_str(), ax_role(n));
-        index.insert(n.node_id.as_str(), n);
-        for child in &n.child_ids {
-            parent_of.insert(child.as_str(), n.node_id.as_str());
-            children_of
-                .entry(n.node_id.as_str())
-                .or_default()
-                .push(child.as_str());
-        }
-    }
-    // Parent roles that render their own name (so child StaticText is a dupe).
-    let mut name_bearing_parent: HashMap<&str, bool> = HashMap::with_capacity(nodes.len());
-    for n in nodes {
-        let role = role_of
-            .get(n.node_id.as_str())
-            .map(String::as_str)
-            .unwrap_or("");
-        name_bearing_parent.insert(
-            n.node_id.as_str(),
-            NAME_FROM_CHILDREN_ROLES.contains(&role) || role == "statictext",
-        );
-    }
-
-    let mut seen: HashSet<&str> = HashSet::with_capacity(nodes.len());
-
-    // Chromium returns the AX tree breadth-first; restore document order so
-    // the agent reads the page the way it is laid out.
-    let ordered = document_order(nodes, &children_of, &parent_of);
-
-    // ---- Pass 1: assign action IDs -------------------------------------
-    //
-    // The IDs must be known before the tree is rendered, because a table
-    // row renders an actionable cell as `[N]` (referencing the link's own
-    // numbered line) instead of repeating its text.
-    let mut id_of_node: HashMap<&str, u32> = HashMap::new();
-    {
-        let mut pass_seen: HashSet<&str> = HashSet::with_capacity(nodes.len());
-        for node in &ordered {
-            if node.ignored {
-                continue;
-            }
-            if !pass_seen.insert(node.node_id.as_str()) {
-                continue;
-            }
-            let role = role_of
-                .get(node.node_id.as_str())
-                .map(String::as_str)
-                .unwrap_or("");
-            if !ACTIONABLE_ROLES.contains(&role) {
-                continue;
-            }
-            if node.backend_node_id.is_none() {
-                continue;
-            }
-            let id = next_id;
-            next_id += 1;
-            map.insert(id, node.backend_node_id.expect("checked above"));
-            id_of_node.insert(node.node_id.as_str(), id);
-        }
-    }
-
-    // ---- Pass 2: render -------------------------------------------------
-    //
-    // Table rows are rendered as ONE line (`a | b | c`), so the cell nodes
-    // themselves must not be emitted again.
-    let mut row_texts: HashMap<&str, String> = HashMap::new();
-    let mut covered_by_row: HashSet<&str> = HashSet::new();
-    for node in &ordered {
-        if node.ignored {
-            continue;
-        }
-        let role = role_of
-            .get(node.node_id.as_str())
-            .map(String::as_str)
-            .unwrap_or("");
-        if role != "row" {
-            continue;
-        }
-        let Some(text) = row_text(node, &role_of, &index, &children_of, &id_of_node) else {
-            continue;
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        row_texts.insert(node.node_id.as_str(), text);
-        for cid in &node.child_ids {
-            let crole = role_of.get(cid.as_str()).map(String::as_str).unwrap_or("");
-            if ROW_CELL_ROLES.contains(&crole) {
-                covered_by_row.insert(cid.as_str());
-            }
-        }
-    }
-
-    for node in &ordered {
-        if node.ignored {
-            continue;
-        }
-        if !seen.insert(node.node_id.as_str()) {
-            continue;
-        }
-        // A cell rendered as part of its row line: emitting it again would
-        // duplicate the text.
-        if covered_by_row.contains(node.node_id.as_str()) {
-            continue;
-        }
-        let role = role_of
-            .get(node.node_id.as_str())
-            .map(String::as_str)
-            .unwrap_or("");
-        let mut name = ax_name(node);
-        if name.is_empty() && derives_name_from_children(role) {
-            // Chromium reports an empty accessible name for some links
-            // whose text is owned by child nodes. Derive it so the agent
-            // can see what the element actually opens.
-            name = derive_name(node.node_id.as_str(), &children_of, &index);
-        }
-
-        // An image that repeats an ancestor's accessible name (an icon link
-        // whose only content is the image) adds a duplicate line, not content.
-        if role == "image"
-            && !name.is_empty()
-            && ancestor_contains(
-                &parent_of,
-                &index,
-                &role_of,
-                node.node_id.as_str(),
-                &name,
-                3,
-            )
-        {
-            continue;
-        }
-
-        // InlineTextBox is pure layout noise - always drop.
-        if role == "inlinetextbox" {
-            continue;
-        }
-        // StaticText duplicating an ancestor's accessible name (e.g. a table
-        // cell whose name is the concatenation of its children).
-        if role == "statictext" {
-            if let Some(pid) = parent_of.get(node.node_id.as_str()) {
-                if name_bearing_parent.get(pid).copied().unwrap_or(false) {
-                    continue;
-                }
-                // Text already present in an ancestor's name -> redundant.
-                if ancestor_contains(&parent_of, &index, &role_of, pid, &name, 3) {
-                    continue;
-                }
-                // A control's value is already rendered as `value="..."`.
-                if ancestor_value_matches(&parent_of, &index, node.node_id.as_str(), &name, 3) {
-                    continue;
-                }
-            }
-        }
-
-        // Table row: emit ONE line for the whole row (`a | b | c`).
-        // The row's own accessible name is empty in Chromium, so without
-        // this the cell text would be lost entirely.
-        if role == "row" {
-            if let Some(text) = row_texts.get(node.node_id.as_str()) {
-                out.push(SemanticNode {
-                    action_id: None,
-                    level: None,
-                    role: "row".to_string(),
-                    name: text.clone(),
-                    extras: Vec::new(),
-                    node_id: node.node_id.clone(),
-                    depth: node_depth(node.node_id.as_str(), &parent_of),
-                });
-            }
-            // The cells themselves are emitted as part of the row line.
-            continue;
-        }
-        // A table's accessible name is the concatenation of all its rows;
-        // the rows are emitted individually -> drop the duplicate.
-        if role == "table" && !node.child_ids.is_empty() {
-            continue;
-        }
-        // `rowgroup` only groups rows - the rows carry the content.
-        // (Chromium computes a rowgroup's name as the concatenation of its
-        // rows, so keeping it would duplicate every row.)
-        if role == "rowgroup" && !node.child_ids.is_empty() {
-            continue;
-        }
-        // `listmarker` is a pure bullet glyph - decoration, not content.
-        if role == "listmarker" {
-            continue;
-        }
-        // Landmark roles (main/banner/navigation/...) carry a name that is
-        // the concatenation of their whole subtree - the children are
-        // emitted individually, so we keep only the structural label.
-        if LANDMARK_ROLES.contains(&role) && !node.child_ids.is_empty() {
-            out.push(SemanticNode {
-                action_id: None,
-                level: None,
-                role: role.to_string(),
-                name: String::new(),
-                extras: Vec::new(),
-                node_id: node.node_id.clone(),
-                depth: node_depth(node.node_id.as_str(), &parent_of),
-            });
-            continue;
-        }
-        // Layout containers (Chromium's internal table roles): their name is
-        // just the concatenation of their children, which we emit
-        // individually - emitting the container name duplicates every child.
-        if LAYOUT_CONTAINER_ROLES.contains(&role) && !node.child_ids.is_empty() {
-            continue;
-        }
-        // Pure structure (list items): no label, no name - the children
-        // carry everything worth emitting.
-        if STRUCTURE_ONLY_ROLES.contains(&role) && !node.child_ids.is_empty() {
-            continue;
-        }
-        // A StaticText that owns *meaningful* children is a concatenation of
-        // them (Chromium emits the whole subtree text on the container) - the
-        // children are emitted individually, so the parent is a duplicate.
-        //
-        // The InlineTextBox child is excluded: in Chromium EVERY StaticText
-        // owns one, so treating it as "has children" dropped every piece of
-        // text on the page.
-        if role == "statictext" && has_meaningful_child(node, &role_of) {
-            continue;
-        }
-        // Pure punctuation (" | ", ".", "-") is decoration, not content.
-        if role == "statictext"
-            && !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_punctuation() || c.is_whitespace())
-            && name.chars().any(|c| c.is_ascii_punctuation())
-        {
-            continue;
-        }
-
-        let is_actionable_role = ACTIONABLE_ROLES.contains(&role);
-        let is_structural = STRUCTURAL_ROLES.contains(&role);
-        let is_content = CONTENT_ROLES.contains(&role);
-
-        // Prune empty structural nodes entirely - no text, cannot be acted on.
-        if is_structural && name.is_empty() {
-            continue;
-        }
-        // Prune empty content shells (no name payload).
-        if is_content && name.is_empty() && role != "heading" {
-            continue;
-        }
-        // Whitespace-only names on unknown roles.
-        if !is_actionable_role && name.is_empty() && !is_content && !is_structural {
-            continue;
-        }
-
-        let extras = ax_extras(node, role);
-
-        // Actionable + backend handle -> numbered line.
-        if is_actionable_role {
-            if name.is_empty() {
-                // An unnamed link cannot be reasoned about by an agent
-                // (icon/anchor without text) -> drop it. Unnamed buttons
-                // stay (icon buttons are meaningful) but are marked.
-                if role == "link" {
-                    if let Some(&id) = id_of_node.get(node.node_id.as_str()) {
-                        map.remove(&id);
-                    }
-                    continue;
-                }
-                name = "(unlabeled)".to_string();
-            }
-            if let Some(id) = id_of_node.get(node.node_id.as_str()) {
-                out.push(SemanticNode {
-                    action_id: Some(*id),
-                    role: role.to_string(),
-                    name,
-                    extras,
-                    level: None,
-                    node_id: node.node_id.clone(),
-                    depth: node_depth(node.node_id.as_str(), &parent_of),
-                });
-                continue;
-            }
-            // No backend id: fall through to unnumbered content (still useful text).
-        }
-
-        // Structural nodes that hold text become plain `text` lines.
-        // `statictext` is plain text too - "Statictext: foo" would be noise
-        // in the agent's prompt.
-        let role = if is_structural || role == "statictext" {
-            "text"
-        } else {
-            role
-        };
-        if name.is_empty() && role != "heading" {
-            continue;
-        }
-        out.push(SemanticNode {
-            action_id: None,
-            level: ax_level(node),
-            role: role.to_string(),
-            name,
-            extras,
-            node_id: node.node_id.clone(),
-            depth: node_depth(node.node_id.as_str(), &parent_of),
-        });
-    }
-
-    (out, map)
-}
-
-#[cfg(test)]
-mod tests {
-    use flashbrowse_cdp::protocol::accessibility::{AXNode, AXProperty, AXValue};
-
-    use super::compress;
-
-    fn val(s: &str) -> AXValue {
-        AXValue {
-            type_: Some("ComputedString".to_string()),
-            value: Some(serde_json::Value::String(s.to_string())),
-        }
-    }
-    fn role(s: &str) -> AXValue {
-        AXValue {
-            type_: Some("RoleValue".to_string()),
-            value: Some(serde_json::Value::String(s.to_string())),
-        }
-    }
-    fn node(id: &str, role_s: &str, name: &str, backend: Option<i64>) -> AXNode {
-        AXNode {
-            node_id: id.to_string(),
-            ignored: false,
-            role: Some(role(role_s)),
-            name: Some(val(name)),
-            value: None,
-            backend_node_id: backend,
-            child_ids: vec![],
-            ignored_reasons: None,
-            properties: None,
-        }
-    }
-    fn with_children(mut n: AXNode, children: &[&str]) -> AXNode {
-        n.child_ids = children.iter().map(|s| s.to_string()).collect();
-        n
-    }
-
-    #[test]
-    fn text_inside_a_dropped_layout_cell_survives() {
-        // Hacker News footer: the LayoutTableCell's name is the concatenation
-        // of its children and the cell itself is dropped, so its StaticText
-        // child is NOT a duplicate. Treating it as one lost "Search:".
-        let cell = with_children(
-            node("1", "layouttablecell", "Guidelines | Search:", Some(1)),
-            &["2", "3"],
-        );
-        let link = with_children(node("2", "link", "Guidelines", Some(2)), &["4"]);
-        let label = node("3", "statictext", "Search:", None);
-        let link_text = node("4", "statictext", "Guidelines", None);
-        let (out, _) = compress(&[cell, link, label, link_text]);
-        let names: Vec<&str> = out.iter().map(|n| n.name.as_str()).collect();
-        assert!(names.contains(&"Search:"), "label dropped: {names:?}");
-        assert_eq!(
-            names.iter().filter(|n| **n == "Guidelines").count(),
-            1,
-            "link text duplicated: {names:?}"
-        );
-    }
-
-    #[test]
-    fn full_tree_is_a_superset_of_pruned_nodes() {
-        let cell = with_children(
-            node("1", "layouttablecell", "Guidelines | Search:", Some(1)),
-            &["2", "3"],
-        );
-        let link = with_children(node("2", "link", "Guidelines", Some(2)), &["4"]);
-        let label = node("3", "statictext", "Search:", None);
-        let link_text = node("4", "statictext", "Guidelines", None);
-        let nodes = [cell, link, label, link_text];
-        let (pruned, _) = super::compress_pruned(&nodes);
-        let (full, _) = super::compress_full(&nodes);
-        assert!(
-            full.len() >= pruned.len(),
-            "full={} pruned={}",
-            full.len(),
-            pruned.len()
-        );
-    }
-
-    #[test]
-    fn slider_and_spinbutton_render_their_value() {
-        let mut slider = node("1", "slider", "Zoom", Some(1));
-        slider.value = Some(val("50"));
-        let mut spin = node("2", "spinbutton", "Quantity", Some(2));
-        spin.value = Some(val("3"));
-        let (out, map) = compress(&[slider, spin]);
-        assert_eq!(map.len(), 2, "both controls are actionable");
-        assert!(out[0].extras.contains(&"value=\"50\"".to_string()));
-        assert!(out[1].extras.contains(&"value=\"3\"".to_string()));
-    }
-
-    #[test]
-    fn prune_ignored_and_empty_structural() {
-        let nodes = vec![
-            AXNode {
-                node_id: "1".to_string(),
-                ignored: true,
-                role: Some(role("button")),
-                name: Some(val("X")),
-                value: None,
-                backend_node_id: Some(1),
-                child_ids: vec![],
-                ignored_reasons: None,
-                properties: None,
-            },
-            node("2", "generic", "", None),
-            node("3", "button", "Submit", Some(10)),
-        ];
-        let (out, map) = compress(&nodes);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].action_id, Some(1));
-        assert_eq!(map.get(&1), Some(&10));
-    }
-
-    #[test]
-    fn assigns_sequential_ids_depth_first() {
-        let nodes = vec![
-            node("1", "link", "Home", Some(1)),
-            node("2", "button", "Go", Some(2)),
-            node("3", "heading", "Hi", None),
-        ];
-        let (out, map) = compress(&nodes);
-        assert_eq!(out[0].action_id, Some(1));
-        assert_eq!(out[1].action_id, Some(2));
-        assert_eq!(out[2].action_id, None);
-        assert_eq!(out[2].role, "heading");
-        assert_eq!(map.len(), 2);
-    }
-
-    #[test]
-    fn unnumbered_without_backend() {
-        let nodes = vec![node("1", "button", "Orphan", None)];
-        let (out, map) = compress(&nodes);
-        assert!(out[0].action_id.is_none());
-        assert!(map.is_empty());
-    }
-
-    #[test]
-    fn heading_level_read_from_properties() {
-        let mut h3 = node("1", "heading", "Three", None);
-        h3.properties = Some(vec![AXProperty {
-            name: "level".to_string(),
-            value: Some(AXValue {
-                type_: Some("integer".to_string()),
-                value: Some(serde_json::Value::from(3)),
-            }),
-        }]);
-        let (out, _) = compress(&[h3]);
-        assert_eq!(out[0].level, Some(3));
-    }
-
-    #[test]
-    fn heading_text_not_duplicated_by_statictext() {
-        let nodes = vec![
-            with_children(node("1", "heading", "Three", None), &["2"]),
-            node("2", "statictext", "Three", Some(5)),
-        ];
-        let (out, _) = compress(&nodes);
-        assert_eq!(out.len(), 1, "statictext dupe must be dropped");
-        assert_eq!(out[0].role, "heading");
-        assert_eq!(out[0].name, "Three");
-    }
-
-    #[test]
-    fn input_value_is_reported() {
-        let mut tb = node("1", "textbox", "Name", Some(9));
-        tb.value = Some(val("oldv"));
-        let (out, _) = compress(&[tb]);
-        assert!(out[0].extras.iter().any(|e| e == "value=\"oldv\""));
-    }
-
-    #[test]
-    fn table_row_keeps_cell_text() {
-        // table > rowgroup > row > cell > statictext
-        let nodes = vec![
-            with_children(node("1", "table", "", None), &["2"]),
-            with_children(node("2", "rowgroup", "", None), &["3"]),
-            with_children(node("3", "row", "", None), &["4", "6"]),
-            with_children(node("4", "cell", "alpha", None), &["5"]),
-            node("5", "statictext", "alpha", None),
-            with_children(node("6", "cell", "ok", None), &["7"]),
-            node("7", "statictext", "ok", None),
-        ];
-        let (out, _) = compress(&nodes);
-        let row = out
-            .iter()
-            .find(|n| n.role == "row")
-            .expect("the row must be emitted");
-        assert_eq!(row.name, "alpha | ok");
-        // The cell text must NOT be dropped, and must NOT be duplicated.
-        let text: Vec<&str> = out.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(text.iter().filter(|t| t.contains("alpha")).count(), 1);
-    }
-
-    #[test]
-    fn table_row_keeps_text_when_cell_has_no_name() {
-        // A cell whose accessible name is empty but which owns the text.
-        let nodes = vec![
-            with_children(node("1", "table", "", None), &["2"]),
-            with_children(node("2", "row", "", None), &["3"]),
-            with_children(node("3", "cell", "", None), &["4"]),
-            node("4", "statictext", "gamma", None),
-        ];
-        let (out, _) = compress(&nodes);
-        let row = out.iter().find(|n| n.role == "row").expect("row");
-        assert_eq!(row.name, "gamma");
-    }
-
-    #[test]
-    fn list_item_keeps_its_text() {
-        // list > listitem > statictext
-        let nodes = vec![
-            with_children(node("1", "list", "", None), &["2"]),
-            with_children(node("2", "listitem", "", None), &["3"]),
-            node("3", "statictext", "Plain item", None),
-        ];
-        let (out, _) = compress(&nodes);
-        assert!(
-            out.iter().any(|n| n.name == "Plain item"),
-            "list item text must survive: {:?}",
-            out.iter().map(|n| &n.name).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn output_is_in_document_order() {
-        // Chromium returns the AX tree breadth-first, so the raw array is
-        // [parent, childA, childB, grandchildA, grandchildB]. Reading the
-        // raw order would put "First" before "Second" only by accident;
-        // the tree says First comes first, and so must the output.
-        let nodes = vec![
-            with_children(node("1", "generic", "", None), &["2", "3"]),
-            with_children(node("2", "heading", "First", None), &["4"]),
-            with_children(node("3", "heading", "Second", None), &["5"]),
-            node("4", "statictext", "First", None),
-            node("5", "statictext", "Second", None),
-        ];
-        let (out, _) = compress(&nodes);
-        let names: Vec<&str> = out.iter().map(|n| n.name.as_str()).collect();
-        let first = names.iter().position(|n| *n == "First").expect("First");
-        let second = names.iter().position(|n| *n == "Second").expect("Second");
-        assert!(first < second, "document order broken: {names:?}");
-    }
-
-    #[test]
-    fn actionable_descendant_is_not_duplicated_in_parent_text() {
-        // A list item containing a link: the link renders itself with an
-        // action ID, so the list item must not repeat its text.
-        let nodes = vec![
-            with_children(node("1", "list", "", None), &["2"]),
-            with_children(node("2", "listitem", "", None), &["3"]),
-            with_children(node("3", "link", "Linked item", Some(42)), &["4"]),
-            node("4", "statictext", "Linked item", None),
-        ];
-        let (out, map) = compress(&nodes);
-        assert_eq!(map.get(&1), Some(&42));
-        let link_lines = out.iter().filter(|n| n.action_id.is_some()).count();
-        assert_eq!(link_lines, 1);
-        // The link text must appear exactly once in the whole output.
-        let occurrences = out
-            .iter()
-            .filter(|n| n.name.contains("Linked item"))
-            .count();
-        assert_eq!(occurrences, 1, "link text duplicated: {out:?}");
-    }
 }

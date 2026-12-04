@@ -15,8 +15,28 @@ pub const EXTRACT_SCRIPT: &str = r#"
   const lines = [];
   lines.push('# ' + (title || 'Untitled'));
   lines.push('');
+  const roots = [];
+  const pending = [document];
+  const visited = new Set();
+  while (pending.length) {
+    const root = pending.pop();
+    if (!root || visited.has(root)) continue;
+    visited.add(root);
+    roots.push(root);
+    const children = [];
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) children.push(el.shadowRoot);
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+        try {
+          if (el.contentDocument) children.push(el.contentDocument);
+        } catch (_) {}
+      }
+    }
+    for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+  }
   const seen = new Set();
-  for (const el of document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote')) {
+  for (const root of roots) {
+  for (const el of root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote')) {
     // Skip if any ancestor is also selected and closer to a deeper block -
     // actually querySelectorAll is flat; dedupe by text to kill <li><p> doubles.
     const tag = el.tagName.toLowerCase();
@@ -46,6 +66,7 @@ pub const EXTRACT_SCRIPT: &str = r#"
       lines.push(out);
     }
     lines.push('');
+  }
   }
   return { title, url, markdown: lines.join('\n') };
 })()

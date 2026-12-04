@@ -12,6 +12,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Tests that cannot assert because a dependency is missing must fail the
+  # build, not print SKIP and pass. A PDF test gated on a tool CI never
+  # installed skipped silently for exactly that reason. The steps below
+  # provision what those tests need (a browser, a font).
+  FLASHBROWSE_REQUIRE_TEST_DEPS: "1"
 
 jobs:
   build-test:
@@ -22,6 +27,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      FLASHBROWSE_PREFER_MANAGED: ${{ matrix.os != 'ubuntu-latest' && '1' || '0' }}
+      FLASHBROWSE_REQUIRE_FIREFOX: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -31,24 +39,56 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # --- font provisioning --------------------------------------------
+      # The PDF font-readiness test serves a system TTF. The Ubuntu image
+      # ships no general-purpose font (only emoji), and the macOS/Windows
+      # images already have one. Without this the test cannot assert on
+      # Ubuntu, and with FLASHBROWSE_REQUIRE_TEST_DEPS set that is a build
+      # failure rather than a silent skip - which is the intent.
+      - name: Install a font (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
+
       # --- browser provisioning -----------------------------------------
-      # The managed Chrome (~120 MB) is cached across runs, keyed by the
-      # exact Chrome-for-Testing stable version. A new Chrome release
-      # invalidates the key automatically (no stale browser, no manual
-      # cache busting). There is deliberately NO prefix fallback: serving
-      # an older Chrome would silently change what the tests exercise.
-      - name: Resolve Chrome-for-Testing stable version
-        id: cft
+      # Ubuntu uses the Chrome package installed on the hosted runner.
+      # macOS and Windows use cached Chrome-for-Testing pinned to stable.
+      - name: Select system Chrome (Linux)
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          ver=$(curl -fsSL --retry 3 \
-            https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json \
-            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const v=JSON.parse(s).channels.Stable.version;process.stdout.write(v)})')
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-          echo "Chrome-for-Testing stable: $ver"
+          chrome_path="$(command -v google-chrome-stable || command -v google-chrome || true)"
+          if [[ -z "$chrome_path" || ! -x "$chrome_path" ]]; then
+            echo "Google Chrome is missing from PATH on the Ubuntu runner" >&2
+            exit 1
+          fi
+          echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"
+          echo "Using system Chrome at $chrome_path"
+
+      - name: Resolve Chrome-for-Testing stable version
+        id: cft
+        if: matrix.os != 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -s)/$(uname -m)" in
+            Darwin/arm64) plat="mac-arm64" ;;
+            Darwin/x86_64) plat="mac-x64" ;;
+            MINGW*/*|MSYS*/*|CYGWIN*/*) plat="win64" ;;
+            *) echo "unsupported runner: $(uname -s) $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 \
+            https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const v=JSON.parse(s);const plat=process.argv[1];const c=v.channels.Stable;const d=(c.downloads.chrome||[]).find(x=>x.platform===plat);if(!d){console.error("no full chrome for "+plat);process.exit(2)}process.stdout.write(c.version+"\n"+d.url)})' "$plat" \
+            > "$RUNNER_TEMP/cft.txt"
+          version="$(head -n 1 "$RUNNER_TEMP/cft.txt")"
+          url="$(tail -n 1 "$RUNNER_TEMP/cft.txt")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "chrome_url=$url" >> "$GITHUB_OUTPUT"
+          echo "Chrome-for-Testing stable: $version ($plat)"
 
       - name: Restore managed Chrome cache
         id: chrome-cache
+        if: matrix.os != 'ubuntu-latest'
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -60,11 +100,14 @@ jobs:
       # `setup` is idempotent: with a warm cache it prints "already installed"
       # and exits in milliseconds; on a miss it downloads and extracts.
       - name: Provision managed Chrome
+        if: matrix.os != 'ubuntu-latest'
         run: cargo run --release --bin flashbrowse -- setup
+        env:
+          FLASHBROWSE_CHROME_VERSION: ${{ steps.cft.outputs.version }}
         shell: bash
 
       - name: Save managed Chrome cache
-        if: steps.chrome-cache.outputs.cache-hit != 'true'
+        if: matrix.os != 'ubuntu-latest' && steps.chrome-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -74,27 +117,100 @@ jobs:
           key: chrome-${{ matrix.os }}-${{ steps.cft.outputs.version }}
 
       - name: Verify browser provisioning
+        if: matrix.os != 'ubuntu-latest'
         run: cargo run --release --bin flashbrowse -- doctor
         shell: bash
 
+      - name: Install Firefox for BiDi tests
+        id: firefox
+        uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: "161.0"
+
+      - name: Verify Firefox provisioning
+        run: |
+          node -e 'const fs = require("node:fs"); const { spawnSync } = require("node:child_process"); const p = process.env.FIREFOX_INSTALL_PATH; const expected = process.env.FIREFOX_EXPECTED_VERSION; const installed = process.env.FIREFOX_INSTALLED_VERSION; if (!p || !fs.existsSync(p) || !fs.statSync(p).isFile()) throw new Error("Firefox setup action did not provide a usable firefox-path"); if (installed !== expected) throw new Error("expected Firefox " + expected + ", setup action installed " + installed); if (process.platform !== "win32") { const r = spawnSync(p, ["--version"], { encoding: "utf8" }); if (r.error || r.status !== 0) throw r.error ?? new Error(r.stderr); const v = (r.stdout + r.stderr).trim(); if (!v.includes(expected)) throw new Error("expected Firefox " + expected + ", got " + v); console.log(v); } else { console.log("Firefox " + installed + " executable verified at " + p); }'
+        env:
+          FIREFOX_INSTALL_PATH: ${{ steps.firefox.outputs.firefox-path }}
+          FIREFOX_EXPECTED_VERSION: "161.0"
+          FIREFOX_INSTALLED_VERSION: ${{ steps.firefox.outputs.firefox-version }}
+
       - name: Doctor report (json)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo run --release --bin flashbrowse -- doctor --json > "$RUNNER_TEMP/doctor.json"
         shell: bash
+        run: |
+          cargo run --release --bin flashbrowse -- doctor --json | tee "$RUNNER_TEMP/doctor.json"
 
       - uses: actions/upload-artifact@v7
-        if: matrix.os == 'ubuntu-latest'
+        if: always() && matrix.os == 'ubuntu-latest'
         with:
           name: doctor-report
           path: ${{ runner.temp }}/doctor.json
 
       - run: cargo test --workspace -- --nocapture
+        env:
+          FIREFOX_PATH: ${{ steps.firefox.outputs.firefox-path }}
+
+      # --- out-of-process iframe assertion (full Chrome) -------------------
+      # The managed browser flashbrowse installs is chrome-headless-shell, which
+      # has no renderer process separation, so there a cross-site frame stays
+      # in the parent process and the out-of-process premise of
+      # select_limitations::an_out_of_process_iframe_is_absent_from_the_tree
+      # cannot hold. The Ubuntu leg runs the full system Chrome and asserts it
+      # there. This step gives macOS and Windows the same coverage by running
+      # that one test against the full Chrome-for-Testing build of the same
+      # pinned version, while the suite above keeps running on the managed
+      # browser flashbrowse ships.
+      - name: Provision full Chrome (out-of-process iframe test)
+        id: full-chrome
+        if: matrix.os != 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$PWD/.full-chrome"
+          mkdir -p "$work"
+          cd "$work"
+          curl -fsSL --retry 3 "${{ steps.cft.outputs.chrome_url }}" -o chrome.zip
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            powershell -NoProfile -Command "Expand-Archive -LiteralPath 'chrome.zip' -DestinationPath 'out' -Force"
+          else
+            unzip -q chrome.zip -d out
+          fi
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            bin="$(find out -type f -name 'chrome.exe' -print -quit)"
+          else
+            bin="$(find out -type f -path '*Contents/MacOS/Google Chrome for Testing' -print -quit)"
+          fi
+          if [[ -z "$bin" ]]; then
+            echo "the full Chrome binary was not found under $work" >&2
+            exit 1
+          fi
+          full="$PWD/$bin"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            full="$(cygpath -w "$full")"
+          fi
+          chmod +x "$full" 2>/dev/null || true
+          echo "path=$full" >> "$GITHUB_OUTPUT"
+          echo "Full Chrome for the iframe test: $full"
+
+      - name: Out-of-process iframe test (full Chrome)
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo test -p flashbrowse-core --test select_limitations
+        env:
+          CHROME_PATH: ${{ steps.full-chrome.outputs.path }}
+
+      - name: Remove the full Chrome copy
+        if: matrix.os != 'ubuntu-latest' && always()
+        shell: bash
+        run: rm -rf "$PWD/.full-chrome"
+
+      - run: cargo test --release -p flashbrowse-cli --test mcp_malformed_smoke
 
   soak:
     name: soak (5 min, linux)
     # Short CI soak: proves the long-running soak harness in scripts/soak.mjs
     # works on a clean runner (no leaked browsers, no drift, no errors).
-    # The full 1-2 h soak is run locally before a release, not in CI.
+    # The full 30-minute release soak is run locally before a release, not in CI.
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
@@ -102,36 +218,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Resolve Chrome-for-Testing stable version
-        id: cft
+      - name: Select system Chrome
         shell: bash
         run: |
-          ver=$(curl -fsSL --retry 3 \
-            https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json \
-            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const v=JSON.parse(s).channels.Stable.version;process.stdout.write(v)})')
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-
-      - name: Restore managed Chrome cache
-        id: chrome-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/flashbrowse/chrome
-          key: chrome-ubuntu-latest-${{ steps.cft.outputs.version }}
-          lookup-only: true
-
-      - name: Provision managed Chrome
-        if: steps.chrome-cache.outputs.cache-hit != 'true'
-        run: cargo run --release --bin flashbrowse -- setup
-        shell: bash
-
-      - name: Save managed Chrome cache
-        if: steps.chrome-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/flashbrowse/chrome
-          key: chrome-ubuntu-latest-${{ steps.cft.outputs.version }}
+          chrome_path="$(command -v google-chrome-stable || command -v google-chrome || true)"
+          if [[ -z "$chrome_path" || ! -x "$chrome_path" ]]; then
+            echo "Google Chrome is missing from PATH on the Ubuntu runner" >&2
+            exit 1
+          fi
+          echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"
+          echo "Using system Chrome at $chrome_path"
 
       - run: cargo build --release --bin flashbrowse
+
+      - name: Browser launch preflight (doctor)
+        shell: bash
+        run: |
+          target/release/flashbrowse doctor --json | tee "$RUNNER_TEMP/soak-doctor.json"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: soak-doctor-report
+          path: ${{ runner.temp }}/soak-doctor.json
+          if-no-files-found: warn
 
       - name: Start local fixture server
         shell: bash

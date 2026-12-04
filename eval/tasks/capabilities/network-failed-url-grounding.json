@@ -1,0 +1,12 @@
+{
+  "id": "network-failed-url-grounding",
+  "fixture": "console-network.html",
+  "goal": "Click \"Run diagnostics\", inspect failed network requests to find the missing JSON endpoint filename that returned 404, enter that filename (without leading slash or full origin) into Failed endpoint, and click Submit failed endpoint.",
+  "success": [
+    {
+      "kind": "evaluate",
+      "expression": "document.getElementById('network-status').textContent.includes('missing-endpoint-739.json') && document.getElementById('network-status').textContent.startsWith('ok:')"
+    }
+  ],
+  "max_turns": 8
+}

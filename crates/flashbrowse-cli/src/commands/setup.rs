@@ -1,8 +1,13 @@
 //! `flashbrowse setup` - download Chrome-for-Testing headless shell.
 //!
-//! Installs to `~/.cache/flashbrowse/chrome/` (Linux/macOS) or
-//! `%LOCALAPPDATA%\flashbrowse\chrome\` (Windows). No manual Chrome
-//! install needed afterwards - `find_chrome()` falls back to this dir.
+//! Unpacks to `~/.cache/flashbrowse/chrome/` (Linux/macOS) or
+//! `%LOCALAPPDATA%\flashbrowse\chrome\` (Windows), and `find_chrome()` then
+//! falls back to this directory, so no separate Chrome install is needed.
+//!
+//! This downloads a browser binary; it installs no system packages and does
+//! not manage the browser's shared libraries. On a minimal Linux image the
+//! browser's system library set has to be present first; see the Linux package
+//! guidance in the README and your distribution's package documentation.
 //!
 //! Pin the CFT version with env `FLASHBROWSE_CHROME_VERSION` (e.g. `131.0.6778.85`).
 
@@ -11,9 +16,16 @@ use std::path::PathBuf;
 use futures_util::StreamExt;
 use serde_json::Value;
 
-/// Chrome-for-Testing stable metadata.
+/// Chrome-for-Testing channel metadata (Stable, Beta, Dev, Canary).
 const VERSIONS_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+
+/// Chrome-for-Testing metadata for every published version, with downloads.
+///
+/// The channel document above publishes `channels` only, so a pinned version
+/// has to be resolved from this one: it carries the `versions` array.
+const ALL_VERSIONS_URL: &str =
+    "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json";
 
 /// User-data/cache dir for the managed browser.
 pub fn managed_chrome_dir() -> PathBuf {
@@ -96,41 +108,57 @@ fn platform_key() -> &'static str {
     }
 }
 
-/// Pick the `chrome-headless-shell` download URL for this platform,
-/// falling back to full `chrome` when headless-shell is absent.
-/// Returns `(url, version)`.
-async fn resolve_download(client: &reqwest::Client) -> anyhow::Result<(String, String)> {
-    let meta: Value = client
-        .get(VERSIONS_URL)
+/// Fetch and parse one Chrome-for-Testing metadata document.
+async fn fetch_metadata(client: &reqwest::Client, url: &str) -> anyhow::Result<Value> {
+    Ok(client
+        .get(url)
         .send()
         .await?
         .error_for_status()?
         .json()
-        .await?;
+        .await?)
+}
+
+/// Pick a pinned version out of the Chrome-for-Testing `versions` array.
+///
+/// Returns `(version, downloads)`.
+fn pinned_download(meta: &Value, want: &str) -> anyhow::Result<(String, Value)> {
+    let versions = meta
+        .get("versions")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("no versions[] in {ALL_VERSIONS_URL} (pin {want})"))?;
+    let entry = versions
+        .iter()
+        .find(|v| v.get("version").and_then(|x| x.as_str()) == Some(want))
+        .ok_or_else(|| anyhow::anyhow!("Chrome version {want} not in CFT metadata"))?;
+    let version = entry
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or(want)
+        .to_string();
+    let downloads = entry
+        .get("downloads")
+        .ok_or_else(|| anyhow::anyhow!("no downloads for pinned version {want}"))?
+        .clone();
+    Ok((version, downloads))
+}
+
+/// Pick the `chrome-headless-shell` download URL for this platform,
+/// falling back to full `chrome` when headless-shell is absent.
+/// Returns `(url, version)`.
+async fn resolve_download(client: &reqwest::Client) -> anyhow::Result<(String, String)> {
     let pinned = std::env::var("FLASHBROWSE_CHROME_VERSION")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     let (version, downloads) = if let Some(ref want) = pinned {
-        let versions = meta
-            .get("versions")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow::anyhow!("no versions[] in metadata (pin {want})"))?;
-        let entry = versions
-            .iter()
-            .find(|v| v.get("version").and_then(|x| x.as_str()) == Some(want.as_str()))
-            .ok_or_else(|| anyhow::anyhow!("Chrome version {want} not in CFT metadata"))?;
-        let ver = entry
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or(want.as_str())
-            .to_string();
-        let dl = entry
-            .get("downloads")
-            .ok_or_else(|| anyhow::anyhow!("no downloads for pinned version {want}"))?;
-        (ver, dl.clone())
+        // A pinned version is not in the channel document: that one lists the
+        // four channels only, so resolve the pin from the full version list.
+        let meta = fetch_metadata(client, ALL_VERSIONS_URL).await?;
+        pinned_download(&meta, want)?
     } else {
+        let meta = fetch_metadata(client, VERSIONS_URL).await?;
         let stable = meta
             .get("channels")
             .and_then(|c| c.get("Stable"))
@@ -177,8 +205,13 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
     let dir = managed_chrome_dir();
     if !force {
         if let Some(bin) = find_managed_binary() {
-            println!("managed Chrome already installed at {}", bin.display());
-            println!("(run 'flashbrowse setup --force' to reinstall)");
+            crate::write_stdout(format_args!(
+                "managed Chrome already installed at {}",
+                bin.display()
+            ))?;
+            crate::write_stdout(format_args!(
+                "(run 'flashbrowse setup --force' to reinstall)"
+            ))?;
             flashbrowse_core::observability::record_op(
                 "setup", "cached", started, None, true, None,
             );
@@ -189,12 +222,12 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("flashbrowse-setup/0.1")
         .build()?;
-    eprintln!(
+    crate::write_stderr(format_args!(
         "resolving Chrome-for-Testing stable ({} ...)...",
         platform_key()
-    );
+    ));
     let (url, version) = resolve_download(&client).await?;
-    eprintln!("chrome-headless-shell {version} <- {url}");
+    crate::write_stderr(format_args!("chrome-headless-shell {version} <- {url}"));
 
     // Download zip streaming to a unique temp file (symlink-safe: O_EXCL
     // semantics via create_new, and a per-pid name so concurrent runs
@@ -223,16 +256,16 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
             let chunk = chunk?;
             use std::io::Write;
             file.write_all(&chunk)?;
-            downloaded += chunk.len() as u64;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
             if total > 0 {
-                eprint!(
+                crate::write_stderr_raw(format_args!(
                     "\r  downloaded {:.1} / {:.1} MB",
                     downloaded as f64 / (1024.0 * 1024.0),
                     total as f64 / (1024.0 * 1024.0)
-                );
+                ));
             }
         }
-        eprintln!();
+        crate::write_stderr(format_args!(""));
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -251,18 +284,23 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
     zip.extract(&extract_tmp)?;
     // Flatten single top-level dir if present (chrome-linux64/ → .)
     let mut staged: Vec<PathBuf> = vec![];
-    for entry in std::fs::read_dir(&extract_tmp)?.flatten() {
+    for entry in std::fs::read_dir(&extract_tmp)? {
+        let entry = entry?;
         staged.push(entry.path());
     }
-    if staged.len() == 1 && staged[0].is_dir() {
-        for entry in std::fs::read_dir(&staged[0])?.flatten() {
-            let dst = extract_tmp.join(entry.file_name());
-            std::fs::rename(entry.path(), &dst)?;
+    if let [single] = staged.as_slice() {
+        if single.is_dir() {
+            for entry in std::fs::read_dir(single)? {
+                let entry = entry?;
+                let dst = extract_tmp.join(entry.file_name());
+                std::fs::rename(entry.path(), &dst)?;
+            }
+            let _ = std::fs::remove_dir(single);
         }
-        let _ = std::fs::remove_dir(&staged[0]);
     }
     // Move staged contents into final dir (replace previous install).
-    for entry in std::fs::read_dir(&extract_tmp)?.flatten() {
+    for entry in std::fs::read_dir(&extract_tmp)? {
+        let entry = entry?;
         let dst = dir.join(entry.file_name());
         if dst.exists() {
             let _ = std::fs::remove_dir_all(&dst);
@@ -282,23 +320,83 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
     }
     // Record version.
-    let _ = std::fs::write(dir.join("VERSION"), &version);
+    std::fs::write(dir.join("VERSION"), &version)?;
     // Verify it runs.
     let out = std::process::Command::new(&bin).arg("--version").output();
     match out {
         Ok(o) if o.status.success() => {
-            println!(
+            crate::write_stdout(format_args!(
                 "OK managed Chrome {} at {}",
                 String::from_utf8_lossy(&o.stdout).trim(),
                 bin.display()
-            );
+            ))?;
         }
-        _ => println!("installed at {} (verify manually)", bin.display()),
+        _ => crate::write_stdout(format_args!(
+            "installed at {} (verify manually)",
+            bin.display()
+        ))?,
     }
-    println!("try: flashbrowse open https://example.com");
+    crate::write_stdout(format_args!("try: flashbrowse open https://example.com"))?;
     flashbrowse_core::observability::record_op("setup", &version, started, None, true, None);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A pinned version is resolved out of the `versions` array, which only the
+    /// full version list carries.
+    #[test]
+    fn pinned_version_is_resolved_from_the_versions_array() {
+        let meta = json!({
+            "timestamp": "2026-12-04T00:00:00.000Z",
+            "versions": [
+                {
+                    "version": "131.0.6778.85",
+                    "downloads": {"chrome": [{"platform": "linux64", "url": "https://example.invalid/old"}]}
+                },
+                {
+                    "version": "158.0.8127.107",
+                    "downloads": {"chrome": [{"platform": "mac-arm64", "url": "https://example.invalid/new"}]}
+                }
+            ]
+        });
+        let (version, downloads) =
+            pinned_download(&meta, "158.0.8127.107").expect("the pinned version is listed");
+        assert_eq!(version, "158.0.8127.107");
+        let url = downloads["chrome"][0]["url"]
+            .as_str()
+            .expect("a download url");
+        assert_eq!(url, "https://example.invalid/new");
+    }
+
+    /// The channel document Google serves publishes `channels` only, so a pin
+    /// resolved against it has to fail loudly instead of silently.
+    #[test]
+    fn pinned_version_reports_metadata_without_a_versions_array() {
+        let meta = json!({
+            "timestamp": "2026-12-04T00:00:00.000Z",
+            "channels": {"Stable": {"version": "158.0.8127.107"}}
+        });
+        let error = pinned_download(&meta, "158.0.8127.107").expect_err("no versions array");
+        assert!(
+            error.to_string().contains("no versions[]"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn pinned_version_reports_an_unknown_version() {
+        let meta = json!({"versions": [{"version": "1.2.3.4", "downloads": {}}]});
+        let error = pinned_download(&meta, "158.0.8127.107").expect_err("unknown version");
+        assert!(
+            error.to_string().contains("not in CFT metadata"),
+            "unexpected error: {error}"
+        );
+    }
 }

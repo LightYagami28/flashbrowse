@@ -1,6 +1,6 @@
-//! ## Significantly larger stress test (Phase 2/3/4 proof point)
+//! ## Additional integration stress coverage
 //!
-//! Proves beyond the 19-test baseline:
+//! Exercises:
 //! 1. Compression at 50k-node scale (CPU + reduction).
 //! 2. 20 sequential navigations on one live session (latency, leaks).
 //! 3. 100-action storm (click/fill/scroll/press_key p50/p95).
@@ -14,10 +14,6 @@
 use std::time::Instant;
 
 use flashbrowse_core::{actions::ScrollDirection, BrowserSession, SessionConfig};
-
-fn skip_if_no_chrome() -> bool {
-    flashbrowse_cdp::find_chrome(None).is_err()
-}
 
 fn pctl(mut xs: Vec<u128>, p: f64) -> u128 {
     if xs.is_empty() {
@@ -96,8 +92,7 @@ fn stress_compression_50k() {
 
 #[tokio::test]
 async fn stress_sequential_open_x20_and_action_storm() {
-    if skip_if_no_chrome() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut s = BrowserSession::launch(SessionConfig::default())
@@ -157,8 +152,7 @@ async fn stress_sequential_open_x20_and_action_storm() {
 
 #[tokio::test]
 async fn stress_parallel_sessions_x5() {
-    if skip_if_no_chrome() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let t0 = Instant::now();
@@ -195,10 +189,61 @@ async fn stress_parallel_sessions_x5() {
     assert!(elapsed.as_secs() < 30, "parallel 5 too slow: {elapsed:?}");
 }
 
+/// Real pages used by the token test, with content that only the real page
+/// has. A marker is required because an error page must never be measured as
+/// a compression result.
+const REAL_PAGES: &[(&str, &str)] = &[
+    ("https://example.com", "Example Domain"),
+    ("https://news.ycombinator.com", "comments"),
+];
+
+/// Hacker News answers bursty clients with this page and HTTP 200. It is not
+/// the site, and its tiny tree must not be reported as a token reduction.
+const RATE_LIMIT_MARKER: &str = "Sorry, we're not able to serve your requests this quickly.";
+
+/// Open a real page, retrying once on a transient network failure.
+///
+/// Local browser launch failures still fail the test loudly (`expect`); only
+/// live network errors or interstitial pages are retried and skipped.
+async fn open_real_page(url: &str, marker: &str) -> Option<(BrowserSession, String, u128)> {
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        let mut session = match BrowserSession::launch(SessionConfig::default()).await {
+            Ok(session) => session,
+            Err(err) if attempt == 0 => {
+                eprintln!("STRESS-REAL {url}: launch failed ({err}); retrying");
+                continue;
+            }
+            Err(err) => panic!("launch failed twice for {url}: {err}"),
+        };
+        let t0 = Instant::now();
+        match session.open(url).await {
+            Ok(tree) if !tree.contains(RATE_LIMIT_MARKER) && tree.contains(marker) => {
+                return Some((session, tree, t0.elapsed().as_millis()));
+            }
+            Ok(tree) => {
+                eprintln!(
+                    "STRESS-REAL {url}: unusable page ({} chars, marker={}, rate_limited={})",
+                    tree.len(),
+                    tree.contains(marker),
+                    tree.contains(RATE_LIMIT_MARKER)
+                );
+                session.shutdown().await;
+            }
+            Err(e) => {
+                eprintln!("STRESS-REAL {url}: open failed: {e}");
+                session.shutdown().await;
+            }
+        }
+    }
+    None
+}
+
 #[tokio::test]
 async fn stress_real_world_tokens() {
-    if skip_if_no_chrome() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     // Real network fetch - skip (not fail) if offline.
@@ -206,16 +251,15 @@ async fn stress_real_world_tokens() {
         .args(["-sI", "-m", "5", "https://example.com"])
         .output();
     if !probe.map(|o| o.status.success()).unwrap_or(false) {
-        println!("SKIP: no network");
+        println!("SKIP (environmental): no network");
         return;
     }
-    for url in ["https://example.com", "https://news.ycombinator.com"] {
-        let mut s = BrowserSession::launch(SessionConfig::default())
-            .await
-            .expect("launch");
-        let t0 = Instant::now();
-        let tree = s.open(url).await.expect("real open");
-        let ms = t0.elapsed().as_millis();
+    let mut measured = 0usize;
+    for &(url, marker) in REAL_PAGES {
+        let Some((s, tree, ms)) = open_real_page(url, marker).await else {
+            println!("SKIP (environmental): {url} unreachable or served an interstitial");
+            continue;
+        };
         let raw = s
             .client()
             .send(
@@ -246,21 +290,26 @@ async fn stress_real_world_tokens() {
                 0.0
             }
         );
-        assert!(tree.len() > 100, "real tree too small for {url}");
+        assert!(raw > 0, "empty raw HTML for {url}");
+        measured += 1;
         s.shutdown().await;
+    }
+    if measured == 0 {
+        println!(
+            "SKIP (environmental): 0 of {} real pages measured",
+            REAL_PAGES.len()
+        );
     }
 }
 
-/// Truncation guard: the same page opened repeatedly must always produce a
-/// complete tree (never a pre-hydration snapshot).
+/// Truncation guard: repeated opens must produce complete, byte-identical trees.
 ///
 /// This is the regression test for the "145 tokens instead of 1770" bug:
 /// Chromium populates the AX tree ~400 ms after `load`, so a naive snapshot
 /// truncates client-rendered pages.
 #[tokio::test]
 async fn stress_no_truncation_across_repeats() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let mut session =
@@ -275,25 +324,31 @@ async fn stress_no_truncation_across_repeats() {
         Array.from({length: 40}, (_, i) => '<p>Row ' + i + '</p>').join('');\
         </script></body></html>";
 
-    let mut sizes = Vec::new();
-    for _ in 0..5 {
-        let tree = session.open(html).await.expect("open");
-        let chars = tree.len();
-        assert!(
-            chars > 200,
-            "tree truncated to {chars} chars - expected the hydrated content"
-        );
-        assert!(tree.contains("Ready"), "button missing from tree");
-        sizes.push(chars);
+    let fixture_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut pages = vec![("hydration", html.to_string())];
+    for name in ["lazy-tabs.html", "modal-dialog.html", "heavy-table.html"] {
+        pages.push((name, format!("file://{}", fixture_dir.join(name).display())));
     }
-    let min = *sizes.iter().min().unwrap();
-    let max = *sizes.iter().max().unwrap();
-    println!("STRESS-NO-TRUNC x5: sizes={sizes:?} (min {min}, max {max})");
-    // Same page -> same tree size (small tolerance for dynamic content).
-    assert!(
-        (max - min) as f64 / (max as f64) < 0.20,
-        "tree size unstable across opens: {sizes:?}"
-    );
+    for (name, page) in pages {
+        let mut expected: Option<String> = None;
+        for iteration in 0..20 {
+            let tree = session.open(&page).await.expect("open");
+            let marker = match name {
+                "hydration" => "Ready",
+                "lazy-tabs.html" => "Panel one visible",
+                "modal-dialog.html" => "Open dialog",
+                "heavy-table.html" => "sku-0200",
+                _ => unreachable!(),
+            };
+            assert!(tree.contains(marker), "{name} missing {marker:?} from tree");
+            if let Some(first) = &expected {
+                assert_eq!(&tree, first, "{name} changed on repeat open {iteration}");
+            } else {
+                expected = Some(tree);
+            }
+        }
+        println!("STRESS-NO-TRUNC {name} x20: exact tree equality");
+    }
 
     session.shutdown().await;
 }
