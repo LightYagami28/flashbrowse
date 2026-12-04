@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
 use flashbrowse_core::SessionConfig;
@@ -26,7 +26,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
     let mut writer = writer;
     let handle: tools::SessionHandle = Arc::new(Mutex::new(None));
 
@@ -35,9 +35,31 @@ where
 
     // 1 MiB max line (M5): protects against a runaway client OOMing the server.
     const MAX_LINE: usize = 1024 * 1024;
-    while let Some(line) = lines.next_line().await? {
-        // Cap before trim/parse (length check is pre-parse).
-        if line.len() > MAX_LINE {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        // Bounded read: never buffer more than MAX_LINE + 1 bytes of a line.
+        buf.clear();
+        let n = (&mut reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .await?;
+        if n == 0 {
+            break;
+        }
+        let terminated = buf.last() == Some(&b'\n');
+        if !terminated && buf.len() > MAX_LINE {
+            // Oversize: discard the rest of the line without buffering it.
+            let mut sink: Vec<u8> = Vec::new();
+            loop {
+                sink.clear();
+                let m = (&mut reader)
+                    .take(8192)
+                    .read_until(b'\n', &mut sink)
+                    .await?;
+                if m == 0 || sink.last() == Some(&b'\n') {
+                    break;
+                }
+            }
             let resp = JsonRpcErrorResponse {
                 jsonrpc: "2.0".to_string(),
                 id: Value::Null,
@@ -46,6 +68,16 @@ where
             write_frame(&mut writer, &resp).await?;
             continue;
         }
+        // Invalid UTF-8 must not terminate the server: reply and keep serving.
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            let resp = JsonRpcErrorResponse {
+                jsonrpc: "2.0".to_string(),
+                id: Value::Null,
+                error: JsonRpcError::new(-32700, "Parse error: invalid UTF-8".to_string()),
+            };
+            write_frame(&mut writer, &resp).await?;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

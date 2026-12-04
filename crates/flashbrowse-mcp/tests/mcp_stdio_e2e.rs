@@ -202,3 +202,79 @@ fn assert_tool_ok(resp: &Value) {
         tool_text(resp)
     );
 }
+
+/// A line that is not valid UTF-8 must yield a -32700 reply and must not
+/// terminate the server; a following valid ping is still answered.
+#[tokio::test]
+async fn test_invalid_utf8_line_does_not_kill_server() {
+    let (server_in, mut client_out) = duplex(64 * 1024);
+    let (server_out, client_in) = duplex(64 * 1024);
+    let mut client_lines = BufReader::new(client_in);
+
+    let server = tokio::spawn(async move {
+        serve(server_in, server_out, SessionConfig::default())
+            .await
+            .expect("serve")
+    });
+
+    client_out.write_all(b"\xff\xfe garbage\n").await.unwrap();
+    let mut line = String::new();
+    client_lines.read_line(&mut line).await.unwrap();
+    assert!(!line.is_empty(), "server died on invalid UTF-8");
+    let v: Value = serde_json::from_str(line.trim()).expect("stdout line must be JSON");
+    assert_eq!(v["error"]["code"], -32700, "unexpected reply: {v}");
+    assert!(v["id"].is_null());
+
+    let resp = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+    )
+    .await;
+    assert_eq!(resp["id"], 7);
+    assert!(resp.get("error").is_none(), "ping error: {resp}");
+
+    drop(client_out);
+    server.await.expect("server task");
+}
+
+/// An over-long line is rejected with -32700 without being buffered whole,
+/// and the server keeps serving afterwards.
+#[tokio::test]
+async fn test_oversize_line_is_rejected_and_server_continues() {
+    let (server_in, mut client_out) = duplex(64 * 1024);
+    let (server_out, client_in) = duplex(64 * 1024);
+    let mut client_lines = BufReader::new(client_in);
+
+    let server = tokio::spawn(async move {
+        serve(server_in, server_out, SessionConfig::default())
+            .await
+            .expect("serve")
+    });
+
+    let writer = tokio::spawn(async move {
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..(2 * 1024 * 1024 / chunk.len()) {
+            client_out.write_all(&chunk).await.unwrap();
+        }
+        client_out.write_all(b"\n").await.unwrap();
+        client_out
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        client_out.flush().await.unwrap();
+        client_out
+    });
+
+    let mut line = String::new();
+    client_lines.read_line(&mut line).await.unwrap();
+    let v: Value = serde_json::from_str(line.trim()).expect("JSON");
+    assert_eq!(v["error"]["code"], -32700, "unexpected reply: {v}");
+    line.clear();
+    client_lines.read_line(&mut line).await.unwrap();
+    let v: Value = serde_json::from_str(line.trim()).expect("JSON");
+    assert_eq!(v["id"], 9, "unexpected reply: {v}");
+
+    drop(writer.await.unwrap());
+    server.await.expect("server task");
+}
