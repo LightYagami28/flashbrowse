@@ -29,10 +29,10 @@ use crate::error::CdpError;
 const DEVTOOLS_TIMEOUT_SECS: u64 = 20;
 
 /// Matches Chromium stderr line, e.g.
-/// `DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc-123`
+/// `DevTools listening on <scheme>://127.0.0.1:9222/devtools/browser/abc-123`
 fn devtools_regex() -> Regex {
-    // Local CDP endpoint reported by Chromium (ws:// on loopback; accept wss:// defensively).
-    Regex::new(r"DevTools listening on ((?:ws|wss)://[^\s]+/devtools/browser/[a-fA-F0-9-]+)")
+    // Local CDP endpoint reported by Chromium on loopback (WebSocket scheme).
+    Regex::new(r"DevTools listening on (wss?://[^\s]+/devtools/browser/[a-fA-F0-9-]+)")
         .expect("regex is valid")
 }
 
