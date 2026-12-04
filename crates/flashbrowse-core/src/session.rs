@@ -436,9 +436,7 @@ impl BrowserSession {
         );
         if let Ok(r) = title_r {
             if let Some(Value::String(s)) = r.result.value {
-                if !s.is_empty() {
-                    self.title = s;
-                }
+                self.title = s;
             }
         }
         if let Ok(r) = url_r {
@@ -1082,10 +1080,10 @@ impl BrowserSession {
     /// `Title`/`URL` header fields via in-page evaluation (best-effort).
     async fn refresh_title_url(&mut self) {
         if let Ok(r) = runtime::evaluate(&self.client, &self.session_id, "document.title").await {
+            // An empty title is a valid answer: the header must describe the
+            // current document, not the previous one.
             if let Some(Value::String(s)) = r.result.value {
-                if !s.is_empty() {
-                    self.title = s;
-                }
+                self.title = s;
             }
         }
         if let Ok(r) = runtime::evaluate(&self.client, &self.session_id, "location.href").await {
