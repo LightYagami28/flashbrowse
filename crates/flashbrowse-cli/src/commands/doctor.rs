@@ -336,7 +336,10 @@ fn count_orphan_browsers() -> usize {
             .args([
                 "-NoProfile",
                 "-Command",
-                "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'flashbrowse-' -and ($_.CommandLine -match 'chrome' -or $_.CommandLine -match 'chromium') } | Measure-Object | Select-Object -ExpandProperty Count",
+                // Match on the image name, not just the command line: the
+                // powershell.exe running this query (and any other tool whose
+                // arguments mention "flashbrowse-" and "chrome") must not count.
+                "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and ($_.Name -like 'chrome*' -or $_.Name -like 'chromium*') -and $_.CommandLine -match 'flashbrowse-' } | Measure-Object | Select-Object -ExpandProperty Count",
             ])
             .output();
         match out {
@@ -365,5 +368,28 @@ mod tests {
         assert!(!chrome_cmdline_has_flashbrowse_profile(
             "/usr/bin/chrome --user-data-dir=/tmp/my-profile"
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::count_orphan_browsers;
+
+    /// A process whose command line mentions "flashbrowse-" and "chrome" but
+    /// whose image is not a browser must not be counted as an orphan.
+    #[test]
+    fn non_browser_process_with_matching_cmdline_is_not_an_orphan() {
+        let before = count_orphan_browsers();
+        let mut decoy = std::process::Command::new("cmd")
+            .args(["/C", "set /p x=flashbrowse-chrome"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn decoy cmd.exe");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let after = count_orphan_browsers();
+        let _ = decoy.kill();
+        let _ = decoy.wait();
+        assert_eq!(before, after, "decoy cmd.exe was counted as an orphan");
     }
 }
