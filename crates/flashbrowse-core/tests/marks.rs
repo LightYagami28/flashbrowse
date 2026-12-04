@@ -62,6 +62,17 @@ fn pixel(frame: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     ]
 }
 
+/// Whether the capture contains a red-dominant pixel.
+///
+/// The comparison runs in u16: the green and blue channels of a white label
+/// are 255, and `255 + 10` overflows a u8.
+fn has_red_dominant_pixel(frame: &[u8]) -> bool {
+    frame.as_chunks::<4>().0.iter().any(|px| {
+        let (r, g, b) = (u16::from(px[0]), u16::from(px[1]), u16::from(px[2]));
+        r > g + 10 && r > b + 10
+    })
+}
+
 fn count_color(frame: &[u8], color: [u8; 4]) -> usize {
     frame
         .as_chunks::<4>()
@@ -69,6 +80,15 @@ fn count_color(frame: &[u8], color: [u8; 4]) -> usize {
         .iter()
         .filter(|px| **px == color)
         .count()
+}
+
+/// The red dominance check must not overflow on a white label.
+#[test]
+fn red_dominance_handles_a_white_pixel() {
+    let white = [255u8, 255, 255, 255];
+    let red = [255u8, 0, 0, 255];
+    assert!(!has_red_dominant_pixel(&white));
+    assert!(has_red_dominant_pixel(&red));
 }
 
 /// The action ID of the first numbered line whose role matches.
@@ -383,17 +403,21 @@ async fn clipped_capture_of_a_scrolled_element_shows_the_element() {
         (DEEP_BUTTON.2, DEEP_BUTTON.3),
         "the clip must match the element box"
     );
-    // The center of the button carries white label text, so it is red-dominant
-    // rather than pure red; the corner is background.
+    // The corner of the button is background, so it is the pure red of the
+    // fixture.
     assert_eq!(
         pixel(&frame, width, 4, 4),
         RED,
         "the clip must show the red button background"
     );
-    let center = pixel(&frame, width, width / 2, height / 2);
+    // The label sits in the middle of the button, so the exact centre pixel
+    // is white text on some platforms and the background on others. What
+    // matters is that the clip shows the button and not the grey spacer at
+    // the same viewport offset, so look for a red-dominant pixel anywhere in
+    // the clip.
     assert!(
-        center[0] > center[1] + 10 && center[0] > center[2] + 10,
-        "the clip must show the red button, not the grey spacer at the same viewport offset (got {center:?})"
+        has_red_dominant_pixel(&frame),
+        "the clip must show the red button, not the grey spacer at the same viewport offset"
     );
     session.shutdown().await;
 }
