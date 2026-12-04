@@ -1,5 +1,5 @@
 {
-  "measured_at": "2026-11-30T03:09:03.820Z",
+  "measured_at": "2026-12-01T09:17:31.997Z",
   "rows": [
     {
       "fixture": "a11y.html",
@@ -13,12 +13,12 @@
         "b": {
           "chars": 551,
           "body_chars": 460,
-          "actions": 0
+          "actions": 12
         },
         "c": {
           "chars": 1488,
           "body_chars": 1397,
-          "actions": 0
+          "actions": 13
         },
         "d": {
           "chars": 1088,
@@ -28,6 +28,37 @@
         "e": {
           "chars": 494,
           "body_chars": 494,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "console-network.html",
+      "url": "http://127.0.0.1:8099/console-network.html",
+      "arms": {
+        "a": {
+          "chars": 544,
+          "body_chars": 440,
+          "actions": 5
+        },
+        "b": {
+          "chars": 630,
+          "body_chars": 526,
+          "actions": 5
+        },
+        "c": {
+          "chars": 1631,
+          "body_chars": 1527,
+          "actions": 5
+        },
+        "d": {
+          "chars": 1309,
+          "body_chars": 1205,
+          "actions": 5
+        },
+        "e": {
+          "chars": 452,
+          "body_chars": 452,
           "actions": 0
         }
       }
@@ -44,12 +75,12 @@
         "b": {
           "chars": 144,
           "body_chars": 69,
-          "actions": 0
+          "actions": 1
         },
         "c": {
           "chars": 354,
           "body_chars": 279,
-          "actions": 0
+          "actions": 1
         },
         "d": {
           "chars": 276,
@@ -59,6 +90,68 @@
         "e": {
           "chars": 71,
           "body_chars": 71,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "delayed.html",
+      "url": "http://127.0.0.1:8099/delayed.html",
+      "arms": {
+        "a": {
+          "chars": 297,
+          "body_chars": 203,
+          "actions": 2
+        },
+        "b": {
+          "chars": 333,
+          "body_chars": 239,
+          "actions": 2
+        },
+        "c": {
+          "chars": 851,
+          "body_chars": 757,
+          "actions": 2
+        },
+        "d": {
+          "chars": 689,
+          "body_chars": 595,
+          "actions": 2
+        },
+        "e": {
+          "chars": 103,
+          "body_chars": 103,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "dialog.html",
+      "url": "http://127.0.0.1:8099/dialog.html",
+      "arms": {
+        "a": {
+          "chars": 179,
+          "body_chars": 97,
+          "actions": 1
+        },
+        "b": {
+          "chars": 191,
+          "body_chars": 109,
+          "actions": 1
+        },
+        "c": {
+          "chars": 370,
+          "body_chars": 288,
+          "actions": 1
+        },
+        "d": {
+          "chars": 316,
+          "body_chars": 234,
+          "actions": 1
+        },
+        "e": {
+          "chars": 77,
+          "body_chars": 77,
           "actions": 0
         }
       }
@@ -75,12 +168,12 @@
         "b": {
           "chars": 859,
           "body_chars": 781,
-          "actions": 0
+          "actions": 9
         },
         "c": {
           "chars": 1855,
           "body_chars": 1777,
-          "actions": 0
+          "actions": 9
         },
         "d": {
           "chars": 1335,
@@ -106,12 +199,12 @@
         "b": {
           "chars": 333,
           "body_chars": 253,
-          "actions": 0
+          "actions": 1
         },
         "c": {
           "chars": 814,
           "body_chars": 734,
-          "actions": 0
+          "actions": 1
         },
         "d": {
           "chars": 652,
@@ -168,12 +261,12 @@
         "b": {
           "chars": 5269,
           "body_chars": 5173,
-          "actions": 0
+          "actions": 9
         },
         "c": {
           "chars": 18392,
           "body_chars": 18296,
-          "actions": 0
+          "actions": 9
         },
         "d": {
           "chars": 15266,
@@ -199,12 +292,12 @@
         "b": {
           "chars": 169,
           "body_chars": 106,
-          "actions": 0
+          "actions": 2
         },
         "c": {
           "chars": 368,
           "body_chars": 305,
-          "actions": 0
+          "actions": 2
         },
         "d": {
           "chars": 278,
@@ -230,12 +323,12 @@
         "b": {
           "chars": 1818,
           "body_chars": 1749,
-          "actions": 0
+          "actions": 60
         },
         "c": {
           "chars": 5518,
           "body_chars": 5449,
-          "actions": 0
+          "actions": 60
         },
         "d": {
           "chars": 4030,
@@ -261,12 +354,12 @@
         "b": {
           "chars": 107,
           "body_chars": 45,
-          "actions": 0
+          "actions": 1
         },
         "c": {
           "chars": 199,
           "body_chars": 137,
-          "actions": 0
+          "actions": 1
         },
         "d": {
           "chars": 169,
@@ -276,6 +369,37 @@
         "e": {
           "chars": 34,
           "body_chars": 34,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "multi-form.html",
+      "url": "http://127.0.0.1:8099/multi-form.html",
+      "arms": {
+        "a": {
+          "chars": 362,
+          "body_chars": 272,
+          "actions": 6
+        },
+        "b": {
+          "chars": 466,
+          "body_chars": 376,
+          "actions": 6
+        },
+        "c": {
+          "chars": 1029,
+          "body_chars": 939,
+          "actions": 6
+        },
+        "d": {
+          "chars": 723,
+          "body_chars": 633,
+          "actions": 6
+        },
+        "e": {
+          "chars": 243,
+          "body_chars": 243,
           "actions": 0
         }
       }
@@ -312,6 +436,68 @@
       }
     },
     {
+      "fixture": "popup-child.html",
+      "url": "http://127.0.0.1:8099/popup-child.html",
+      "arms": {
+        "a": {
+          "chars": 217,
+          "body_chars": 125,
+          "actions": 0
+        },
+        "b": {
+          "chars": 239,
+          "body_chars": 147,
+          "actions": 0
+        },
+        "c": {
+          "chars": 466,
+          "body_chars": 374,
+          "actions": 0
+        },
+        "d": {
+          "chars": 388,
+          "body_chars": 296,
+          "actions": 0
+        },
+        "e": {
+          "chars": 103,
+          "body_chars": 103,
+          "actions": 0
+        }
+      }
+    },
+    {
+      "fixture": "popup.html",
+      "url": "http://127.0.0.1:8099/popup.html",
+      "arms": {
+        "a": {
+          "chars": 355,
+          "body_chars": 268,
+          "actions": 3
+        },
+        "b": {
+          "chars": 401,
+          "body_chars": 314,
+          "actions": 3
+        },
+        "c": {
+          "chars": 1001,
+          "body_chars": 914,
+          "actions": 3
+        },
+        "d": {
+          "chars": 827,
+          "body_chars": 740,
+          "actions": 3
+        },
+        "e": {
+          "chars": 290,
+          "body_chars": 290,
+          "actions": 0
+        }
+      }
+    },
+    {
       "fixture": "shadow.html",
       "url": "http://127.0.0.1:8099/shadow.html",
       "arms": {
@@ -323,12 +509,12 @@
         "b": {
           "chars": 327,
           "body_chars": 243,
-          "actions": 0
+          "actions": 1
         },
         "c": {
           "chars": 862,
           "body_chars": 778,
-          "actions": 0
+          "actions": 1
         },
         "d": {
           "chars": 718,
@@ -354,12 +540,12 @@
         "b": {
           "chars": 377,
           "body_chars": 295,
-          "actions": 0
+          "actions": 1
         },
         "c": {
           "chars": 933,
           "body_chars": 851,
-          "actions": 0
+          "actions": 1
         },
         "d": {
           "chars": 753,
@@ -385,12 +571,12 @@
         "b": {
           "chars": 2135,
           "body_chars": 2057,
-          "actions": 0
+          "actions": 3
         },
         "c": {
           "chars": 15640,
           "body_chars": 15562,
-          "actions": 0
+          "actions": 3
         },
         "d": {
           "chars": 8448,
@@ -416,12 +602,12 @@
         "b": {
           "chars": 608,
           "body_chars": 526,
-          "actions": 0
+          "actions": 2
         },
         "c": {
           "chars": 1302,
           "body_chars": 1220,
-          "actions": 0
+          "actions": 2
         },
         "d": {
           "chars": 1138,

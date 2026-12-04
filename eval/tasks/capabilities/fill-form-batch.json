@@ -1,0 +1,12 @@
+{
+  "id": "fill-form-batch",
+  "fixture": "multi-form.html",
+  "goal": "Fill First Name with Ada, Last Name with Lovelace, Email with ada@example.com, City with London, and Role with Engineer (use the batch form-fill tool if available), then click Submit form.",
+  "success": [
+    {
+      "kind": "evaluate",
+      "expression": "document.getElementById('result').textContent === 'submitted:Ada|Lovelace|ada@example.com|London|Engineer'"
+    }
+  ],
+  "max_turns": 10
+}

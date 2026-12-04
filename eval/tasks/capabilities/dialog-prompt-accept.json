@@ -1,0 +1,12 @@
+{
+  "id": "dialog-prompt-accept",
+  "fixture": "dialog.html",
+  "goal": "Click \"Enter code\" and accept the native prompt dialog with text OMEGA-7 (use dialog_action='accept' and prompt_text='OMEGA-7').",
+  "success": [
+    {
+      "kind": "evaluate",
+      "expression": "document.getElementById('prompt-out').textContent === 'accepted:OMEGA-7'"
+    }
+  ],
+  "max_turns": 6
+}
