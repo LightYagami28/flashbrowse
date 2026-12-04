@@ -297,22 +297,29 @@ fn ancestor_value_matches(
 /// Descendants that are themselves actionable (a link inside a list item,
 /// a button inside a table cell) are SKIPPED: they are emitted on their
 /// own with an action ID, so including their text here would duplicate it.
+///
+/// Direct `StaticText` children are always kept in full: the compressor
+/// suppresses them as duplicates of this name, so this name is their only
+/// copy (a paragraph whose text runs alternate with many links). The caps
+/// only bound how much deeper descendant text is pulled in.
 fn derive_name(
     node_id: &str,
     children_of: &HashMap<&str, Vec<&str>>,
     index: &HashMap<&str, &AXNode>,
 ) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(4);
-    let mut stack: Vec<&str> = children_of
-        .get(node_id)
-        .map(|v| v.to_vec())
-        .unwrap_or_default();
+    let direct: &[&str] = children_of.get(node_id).map(Vec::as_slice).unwrap_or(&[]);
+    let mut stack: Vec<&str> = direct.to_vec();
     stack.reverse();
     let mut visited: usize = 0;
+    let mut deep_parts: usize = 0;
     while let Some(id) = stack.pop() {
-        visited += 1;
-        if visited > 64 {
-            break;
+        let is_direct = direct.contains(&id);
+        if !is_direct {
+            visited += 1;
+            if visited > 64 {
+                continue;
+            }
         }
         let Some(child) = index.get(id) else { continue };
         let role = ax_role(child);
@@ -323,9 +330,11 @@ fn derive_name(
         if role == "statictext" {
             let text = ax_name(child);
             if !text.is_empty() {
-                parts.push(text);
-                if parts.len() >= 6 {
-                    break;
+                if is_direct {
+                    parts.push(text);
+                } else if deep_parts < 6 {
+                    deep_parts += 1;
+                    parts.push(text);
                 }
             }
         } else if role != "inlinetextbox" {
@@ -1250,5 +1259,54 @@ mod tests {
             .filter(|n| n.name.contains("Linked item"))
             .count();
         assert_eq!(occurrences, 1, "link text duplicated: {out:?}");
+    }
+
+    #[test]
+    fn paragraph_text_after_many_links_survives() {
+        // <p>Visit <a>L1</a>, ... <a>L6</a> and TAILWORD here.</p>
+        // The paragraph's StaticText children are suppressed as duplicates of
+        // the paragraph's derived name, so that name must hold ALL of them.
+        // A cap on the derived text dropped everything after the sixth run.
+        let mut nodes = Vec::new();
+        let mut kids: Vec<String> = Vec::new();
+        let mut rest = Vec::new();
+        let mut next = 2;
+        let text = |t: &str, kids: &mut Vec<String>, rest: &mut Vec<AXNode>, next: &mut i32| {
+            let id = next.to_string();
+            *next += 1;
+            kids.push(id.clone());
+            rest.push(node(&id, "statictext", t, None));
+        };
+        text("Visit ", &mut kids, &mut rest, &mut next);
+        for i in 1..=6 {
+            let link_id = next.to_string();
+            let text_id = (next + 1).to_string();
+            next += 2;
+            kids.push(link_id.clone());
+            let label = format!("L{i}");
+            rest.push(with_children(
+                node(&link_id, "link", &label, Some(i64::from(i))),
+                &[text_id.as_str()],
+            ));
+            rest.push(node(&text_id, "statictext", &label, None));
+            let sep = if i < 6 { ", " } else { " and TAILWORD here." };
+            text(sep, &mut kids, &mut rest, &mut next);
+        }
+        let kid_refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+        nodes.push(with_children(node("1", "paragraph", "", None), &kid_refs));
+        nodes.extend(rest);
+
+        let (out, map) = compress(&nodes);
+        assert_eq!(map.len(), 6);
+        let para = out
+            .iter()
+            .find(|n| n.node_id == "1")
+            .unwrap_or_else(|| panic!("paragraph missing: {out:?}"));
+        assert!(
+            para.name.contains("and TAILWORD here."),
+            "tail text dropped: {:?}",
+            para.name
+        );
+        assert!(para.name.starts_with("Visit"), "{:?}", para.name);
     }
 }
