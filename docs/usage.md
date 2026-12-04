@@ -1,0 +1,356 @@
+# Usage guide
+
+This guide covers the `flashbrowse` command line interface and the browser tools
+provided by its MCP server. For repository structure, see
+[Architecture](architecture.md). For measurement methods and results, see
+[Benchmarks](benchmarks.md).
+
+## Commands
+
+```text
+flashbrowse setup                    # download managed Chrome-for-Testing (~100-126 MB by platform)
+flashbrowse open <url>               # compressed action tree (ephemeral browser)
+flashbrowse open <url> --session-id s1   # ...and keep the browser alive
+flashbrowse open <url> --engine firefox  # use an installed Firefox via WebDriver BiDi
+flashbrowse act <id> --session-id s1 --action click --value ...
+flashbrowse dump <url> --format markdown|axtree|raw|fidelity
+flashbrowse bench <url>              # latency + token self-measurement
+flashbrowse mcp                      # MCP stdio server for Claude Code / Cursor / Codex
+flashbrowse close --session-id s1    # stop a persistent browser
+
+flashbrowse doctor                   # environment diagnostics (exit 1 on failure)
+flashbrowse doctor --json            # same, machine readable
+flashbrowse stats                    # latency / token / error stats from the metrics trail
+flashbrowse stats --limit 500 --json
+flashbrowse update                   # download and install the latest release
+flashbrowse update --check           # check only, do not install
+```
+
+Global flags: `--engine chrome|firefox`, `--chrome-path <p>`,
+`--firefox-path <p>`, `--text-only`, `--full-render`,
+`--resource-policy agent-default|text-only|full-render`,
+`--stealth-profile host-native|windows`, `--verbose`,
+`--log-format text|json`.
+
+`open` launches a fresh browser on every call, so `--session-id` only keeps that
+browser alive for later `act` calls; it does not make a second `open` reuse it.
+Calling `open --session-id s1` twice is refused while the first browser is
+still running, because launching again would overwrite the session record and
+orphan the first browser. Stop it with `flashbrowse close --session-id s1`, or
+use a different id. `act` has no navigate action, so to visit several URLs
+without paying browser startup each time, run one `flashbrowse mcp` server and
+call `browser_open` repeatedly: the MCP server reuses a connected session.
+`browser_navigate` only does `back`, `forward`, and `reload`; it does not go to
+a new URL.
+
+Set `FLASHBROWSE_ENGINE=firefox` to select Firefox for MCP or other CLI
+commands. `flashbrowse setup` installs managed Chrome only; install Firefox
+separately or set `--firefox-path`/`FIREFOX_PATH` to its executable. A remote
+Firefox WebDriver BiDi endpoint can be selected with `--bidi-url` when using
+`--engine firefox`. Chrome CDP remains the default. CI pins Firefox 161.0 for
+integration coverage; this does not represent a cross-engine performance
+comparison.
+
+On Firefox, restricted-policy screenshot preparation cannot re-request media
+blocked inside child frames. If a screenshot needs those resources, use
+`--resource-policy full-render` for that session so the media is not blocked.
+
+On Firefox, closed shadow roots are captured through a preload hook that wraps
+`Element.prototype.attachShadow`, so a document that had already loaded before
+the hook was installed keeps its closed roots invisible until its next
+navigation. That affects attaching to an older persistent session and adopting
+an already-open popup; `open` and every later navigation are unaffected.
+
+Typing a binary path for the engine you did not select is rejected instead of
+silently ignored: `--chrome-path` requires `--engine chrome` and
+`--firefox-path` requires `--engine firefox`. `flashbrowse doctor` is exempt
+because it probes both browsers, so it accepts a path for each one.
+
+Chrome discovery checks an explicit `--chrome-path`, then `CHROME_PATH` and
+`CHROME_BINARY`, followed by system and managed installations. Set either
+environment variable to use a browser outside the usual locations. Set
+`FLASHBROWSE_PREFER_MANAGED=1` to check the managed installation before Chrome
+on `PATH`. Run `flashbrowse setup` only when no suitable Chrome installation
+is available.
+
+## Existing browser profiles and file transfer
+
+`flashbrowse open <url> --user-data-dir <directory>` launches Chrome with the
+selected profile. Use `--cdp-url <http://host:port>` or a browser `ws://`
+endpoint to attach to an existing Chrome process. Attached browsers remain
+running when flashbrowse disconnects. The two options cannot be combined.
+The MCP server accepts the same flags:
+
+```text
+flashbrowse mcp --cdp-url http://127.0.0.1:9222 --file-root ./browser-files
+flashbrowse mcp --storage-state-root ./states
+flashbrowse act 4 --session-id s1 --action upload --value ./report.pdf
+```
+
+MCP `browser_storage_state` imports or exports cookies and per-origin
+localStorage using named JSON files under `--storage-state-root` (default
+`~/.cache/flashbrowse/storage-state`). MCP `browser_upload` accepts paths only
+within `--file-root` (default `~/.cache/flashbrowse/files`). Downloads are
+saved under that root's `downloads` directory. `browser_downloads` reports
+download progress and can wait for completion or cancellation. With
+`--engine firefox` the byte counters are always `0`: WebDriver BiDi exposes
+`browsingContext.downloadWillBegin` and `downloadEnd` but no progress events,
+so only the state and filename are reported. Native
+JavaScript alerts are accepted by default; confirms and prompts are dismissed.
+Pass `dialog_action` to `browser_act` to override the next dialog, and include
+`prompt_text` only when accepting a prompt.
+
+## MCP tool groups
+
+- **History & explicit waits:** `browser_navigate` (`back`, `forward`,
+  `reload`) and `browser_wait_for` (`text`, `selector`, `url`,
+  `network_idle_ms` with open `shadowRoot` traversal).
+- **Richer inputs & framework clickables:** `browser_act` supports
+  `double_click`, `right_click`, `drag_and_drop` (`target_action_id`), modifier
+  key chords (`Control+K`, `Meta+Enter`, `Shift+Tab`), and element-targeted
+  `scroll`. Non-ARIA clickable detection covers React `__reactProps$.onClick`
+  and `cursor: pointer` elements (`cap = 48`) verified via
+  `DOMDebugger.getEventListeners` (with `Runtime.releaseObjectGroup` cleanup).
+- **Console, network, headers & route mocking:** `browser_console`,
+  `browser_network` (request/response logs, failed-only filter, response body
+  inspection up to 64 KiB, persistent `set_headers`), and lazy `browser_route`
+  (`Fetch.enable` wildcard fulfill/abort rules preserved across tab switches).
+- **Isolated browser contexts:** `browser_contexts` (`list`, `create`,
+  `select`, `close`) runs isolated incognito-like `BrowserContext` sessions in
+  one Chrome process without leaking cookies, `localStorage`, or background
+  tasks.
+- **Emulation, permissions, element capture & PDF:** `browser_emulate`
+  (viewport/mobile/DPR, timezone, locale, geolocation, permissions, full
+  `reset`), `browser_screenshot` with `action_id` bounding-box clipping, and
+  `browser_pdf` confined under `--file-root/pdfs/`.
+
+## Tabs, forms, and accessibility trees
+
+- **Multi-tab & popup lifecycle:** `browser_tabs` lists, selects, and closes
+  pages (rejecting closing the last tab). Popups opened by `browser_open` or
+  `browser_act` are tracked via `Target.targetCreated` / `attachedToTarget`,
+  settled automatically, and fall back to their opener when closed.
+- **Batched form filling (`browser_fill_form`):** update multiple
+  `{action_id, value}` fields from one starting tree in a single call and get
+  back one authoritative refreshed tree (or completed IDs plus the refreshed
+  tree if a field becomes unavailable mid-batch).
+- **Nested trees, open shadow roots, and clickable non-ARIA elements:**
+  sessions default to indented `render_nested` output (flat `render` remains
+  available), settle tracking and `browser_extract_markdown` traverse open
+  `shadowRoot`s, and visible non-ARIA elements with explicit click handlers
+  (`<div onclick>`, `.onclick`) receive action IDs in document order without
+  duplicating text or wrapping already-actionable buttons/links.
+- **Live policy switching & coherent stealth profiles:** changing
+  `resource_policy` in MCP updates `Network.setBlockedURLs` on the live session
+  without restarting Chrome. `--stealth-profile host-native|windows` (default
+  `host-native`) strips `HeadlessChrome` and keeps `User-Agent`,
+  `navigator.platform`, and Client Hints coherent.
+- **Transport & latency gains:** POSIX pipe transport on Unix, adaptive
+  post-action settle, and bounded concurrent child iframe fetching reduced
+  `cold_open` p95 by 29.4%, `warm_open` p95 by 16.8%, and `warm_act` p95 by
+  85.8% (`445.2 ms -> 63.3 ms`).
+
+## URL handling and resource policy
+
+The scheme is optional, like an address bar: `flashbrowse open example.com`
+uses `https://`, while local hosts (`localhost:3000`, `127.0.0.1`, `::1`,
+`*.local`, RFC1918 addresses) use `http://` because a dev server is plain HTTP
+in practice. An explicit scheme is never rewritten. Anything that cannot be a
+URL (a search query, a bare path) fails with the fix in the message instead of
+a CDP error. `dump` and `bench` resolve the same way. MCP `browser_open`
+resolves the same way too, then still applies its allowlist (`http`, `https`,
+`data`, `about:blank`; `file://` stays CLI-only).
+
+Precedence: `--resource-policy` > `--full-render` / `--text-only` >
+`FLASHBROWSE_RESOURCE_POLICY` > `agent-default`. Conflicting flags fail
+loudly rather than silently picking one.
+
+## Screenshots and PDF export
+
+**One MCP for hands and eyes:** after `browser_open` / `browser_act`, call
+`browser_screenshot` on the same session (do not start Playwright or a second
+browser MCP). In `agent-default` and `text-only` modes, screenshots and PDF
+exports temporarily allow blocked images and fonts, then attempt to re-request
+blocked page images and pending CSS webfonts. Chrome does not retry a request
+that the network layer already blocked. Recovery is best-effort and can miss
+unavailable images, pages with more than 200 blocked images, or fonts that
+cannot be identified in a stylesheet. Coverage includes a cross-origin
+stylesheet with a signed font URL; that case does not imply every page or font
+format will recover. The capture waits up to `timeout_ms` for network, image,
+and font readiness, then proceeds best-effort if the deadline expires. Under
+`full-render`, tracker URLs remain blocked and font/image blocks are not
+lifted; lazy-content preparation can still run before the readiness wait.
+
+**Set-of-marks (`marks: true`):** the capture comes back with a numbered tag
+drawn on every action ID that intersects it, plus a text block listing those
+marks as `[id] role: "name"`. The numbers are the `action_id` values
+`browser_act` accepts, so a vision model can look at the picture and act by
+number. Labels are composited onto the PNG **after** capture: nothing is
+injected into the page, so the accessibility tree, the layout, and any later
+screenshot are unaffected, and a cancelled capture cannot leave a label behind.
+Marks are reported in document CSS pixels and mapped through the capture's own
+origin and scale, so they are correct for a viewport capture, a full-page
+capture, an element clip, and a device pixel ratio other than 1. An element
+outside the captured region is not marked at all. Combining `marks` with
+`action_id` clips first and then marks only what the clip contains.
+
+A mark is listed only when its number was actually drawn. The tag shrinks to
+fit a small element clip rather than being dropped, and a picture too small for
+even the smallest tag is left unmarked instead of being listed as marked. The
+listing is bounded at 200 marks and 120 characters per name, and a page with
+more than 500 actionable elements reports how many IDs were not marked. A
+capture larger than 64 megapixels is refused with an error naming the size,
+because decoding it would allocate hundreds of megabytes; capture a viewport or
+an element clip instead.
+
+## Comboboxes and `select`
+
+`browser_act {action: "select", action_id, value}` handles both kinds of
+control:
+
+- **Native `<select>`:** the option is matched and the value set in JavaScript,
+  so the native dropdown popup never opens. `input` is dispatched before
+  `change`, and both are `composed`, so a listener outside a shadow root
+  still sees them.
+- **Framework combobox** (`role="combobox"`, `aria-haspopup="listbox"`, or a
+  wrapper around one): the control is opened with a real click, the option list
+  is read from the popup this combobox owns, and the matching option gets a
+  real click. A combobox that only renders options after typing (React Select,
+  MUI Autocomplete) is typed into first, without clicking again, because a
+  second click on a toggle-style combobox closes the popup.
+
+The option list is scoped to the element named by `aria-controls` / `aria-owns`,
+else to a visible listbox or menu, else to `role="option"` anywhere. A
+navigation menu or an unrelated `data-value` element elsewhere on the page is
+therefore never mistaken for the popup. When several options match, the one
+nearest the combobox wins. A combobox inside a same-process iframe works: the
+option rectangle is converted to the top frame's viewport before the click.
+
+Matching follows the reference implementations: zero-width characters are
+stripped, whitespace is trimmed and collapsed, the option label is compared
+case-sensitively, and the option `value` is an exact fallback. Disabled options
+are never selected, including an option inside a disabled `optgroup` or an
+`aria-disabled` ancestor.
+
+A text that matches no option, or a target that is neither a `<select>` nor a
+combobox, is an **error** and the selection is left unchanged. The no-match
+error lists the options that were available before any typing narrowed the
+list. A click that did not take effect is an error too: the popup closing or
+the value changing is what counts as success, so a missed click can no longer
+be reported as a successful selection. Every failure sends Escape to dismiss
+the popup and rebuilds the action map, so the IDs the caller holds still
+describe the page. Dismissal depends on the page handling Escape, which every
+real framework combobox does; a hand-rolled one that ignores Escape keeps its
+popup open, and the rebuilt tree then describes the page with the popup open.
+This is a behavior change from v1.6.1, where a miss was only written to the
+stderr log and the call still returned a tree.
+
+Two cases do not work, and both are locked by
+`crates/flashbrowse-core/tests/select_limitations.rs` so the behaviour cannot
+change silently:
+
+- Options inside a **closed** shadow root: the option search cannot see them,
+  so `select` fails with `no option matching ...`. Options inside an **open**
+  shadow root do work.
+- An **out-of-process (cross-site)** iframe: its content never enters the
+  accessibility tree, so nothing inside it has an action ID and no action can
+  target it. `Page.getFrameTree` on the main session does not list such a frame.
+
+A same-host cross-origin iframe is in-process and does work, for `select` and
+for a plain click; `crates/flashbrowse-core/tests/select_cross_origin.rs`
+covers both. The offset rule behind it is measured, not assumed:
+`DOM.getBoxModel` on the main session reports main-frame relative quads for an
+in-process frame, while an in-page `getBoundingClientRect` is always
+frame-local, so only the latter takes the owner frame offset.
+
+`browser_pdf` prints with **print media**, so `@media print` rules apply. Its
+output is confined under `--file-root/pdfs/<name>.pdf`. Paper size and margins
+are in inches and default to US Letter (8.5 x 11) with 1 cm margins:
+```jsonc
+{
+  "name": "receipt",
+  "paper_width": 4.0,      // fallback unless a CSS @page size is preferred
+  "paper_height": 6.0,
+  "margin_top": 0.1, "margin_right": 0.1, "margin_bottom": 0.1, "margin_left": 0.1,
+  "prefer_css_page_size": false,
+  "prepare_lazy_content": true,
+  "timeout_ms": 8000        // readiness poll budget, clamped to 500-60000 ms
+}
+```
+
+Set `prefer_css_page_size: true` to prefer a size declared by the page's `@page`
+rule. If no CSS page size is declared, the explicit paper dimensions remain the
+fallback. The readiness polling phase is bounded by `timeout_ms` after resource
+and lazy-content preparation; those preparation steps can add time before the
+polling budget begins. If the deadline expires while a font, image, or network
+request is still pending, capture continues with the page's current rendering.
+
+For MCP calls, the 120-second `tools/call` deadline covers tool execution. If a
+screenshot or PDF task is aborted at that deadline, the recovery path waits up
+to 16 seconds for the temporarily changed resource policy to be restored. If
+restoration fails, flashbrowse closes the affected isolated context or resets
+the shared browser, and that cleanup can add more time before the error reply.
+A tool error can therefore arrive after 120 seconds. The `timeout_ms` option
+does not bound this overall MCP response time.
+
+## Observability
+
+Every operation (CLI **and** MCP tool calls) appends a record to
+`~/.cache/flashbrowse/metrics.jsonl`:
+
+```json
+{"ts":1794660615,"op":"mcp:browser_open","target":"https://example.com","ms":512,"tokens":1215,"actions":24,"ok":true}
+```
+
+`flashbrowse stats` aggregates that trail:
+
+```text
+flashbrowse stats  (last 200 operations)
+  latency   p50 282 ms   p95 1453 ms   max 1962 ms   avg 351 ms
+  payload   p50 1215 tokens   total 1834631 tokens   avg 12.4 actions
+  errors    15 (0.60%)
+```
+
+Logs go to **stderr only** (stdout stays pure JSON-RPC, which MCP requires).
+`--log-format json` makes every log line a single JSON object, ready for a log
+shipper:
+
+```sh
+flashbrowse open https://example.com --log-format json
+```
+
+## Update channel
+
+`flashbrowse update` checks GitHub Releases for a newer tag. The channel is
+selected with `FLASHBROWSE_UPDATE_CHANNEL`:
+
+| value | picks |
+|---|---|
+| `stable` (default) | the latest `vX.Y.Z` release |
+| `beta` | the latest `vX.Y.Z-beta*` / `-rc*` |
+| `nightly` | the latest `vX.Y.Z-nightly*` |
+| `off` | never check |
+
+Without `--check`, `flashbrowse update` downloads the matching platform
+archive from GitHub Releases and replaces the running executable in place. Pass
+`--check` to only report whether a newer release is available.
+
+## `flashbrowse doctor`
+
+Pre-flight diagnostics for agents and CI: Chromium presence and version,
+Firefox presence and version, managed-Chrome install, cache-dir writability,
+free temp space, available memory, stored sessions, and orphaned browser
+processes. Exits `1` if a blocking check fails.
+
+The Chromium check launches and shuts down a real browser session, then runs the
+browser's `--version` probe and requires both steps to succeed. This catches a
+browser binary that prints a version but cannot start because a shared library
+is missing. The Firefox check does the same with a real WebDriver BiDi session:
+a Firefox that cannot report its version is a failure, and a Firefox that is not
+found is reported as optional unless `--engine firefox` is selected.
+
+```text
+flashbrowse doctor
+flashbrowse doctor --json
+```
+

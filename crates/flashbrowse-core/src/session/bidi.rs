@@ -1,0 +1,304 @@
+//! Firefox WebDriver BiDi session implementation backing [`BrowserSession`](crate::BrowserSession).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use flashbrowse_bidi::protocol::{
+    browser, browsing_context, emulation, input, network, permissions, script, session, storage,
+};
+use flashbrowse_bidi::{BidiClient, FirefoxLaunchOptions, FirefoxProcess};
+use flashbrowse_cdp::protocol::accessibility::AXNode;
+use flashbrowse_cdp::protocol::target::TargetInfo;
+use serde_json::Value;
+
+use crate::actions::ScrollDirection;
+use crate::driver::{
+    handle_blocked_request, BiDiDriver, BidiInterceptController, BrowserDriver,
+    BIDI_CLOSED_SHADOW_PRELOAD,
+};
+use crate::engine::BrowserEngine;
+use crate::interceptor::{blocked_patterns, blocked_patterns_for_screenshot};
+use crate::markdown::EXTRACT_SCRIPT;
+use crate::observability_session::{ConsoleEntry, NetworkEntry, RouteRule};
+use crate::resource_policy::ResourcePolicy;
+use crate::stealth::{stealth_script, StealthProfile, SETTLE_DIAGNOSTICS_SCRIPT};
+use crate::tree::{compress, render_nested, ActionMap};
+
+use super::{
+    build_action_labels, download_directory, now_ms, settle_shadow_enabled, sha256_hex,
+    tree_fingerprint, ActionLabels, CoreError, DialogInfo, DialogPolicy, DialogState, DownloadInfo,
+    DownloadTracker, EmulationOptions, EngineDetachedSession, EngineSessionConfig, FillFormOutcome,
+    PdfExportOptions, PdfOptions, ScreenshotOptions, WaitCondition, SCREENSHOT_PREPARE_MS_MAX,
+    SETTLE_DOM_STATS_JS,
+};
+
+mod actions;
+mod capture;
+mod lifecycle;
+mod navigation;
+mod observability;
+mod select;
+mod storage_ops;
+mod tabs;
+
+const MAX_LOG_ENTRIES: usize = 200;
+
+struct BidiContextCleanup {
+    client: Arc<BidiClient>,
+    user_context: Option<String>,
+}
+
+impl BidiContextCleanup {
+    fn new(client: Arc<BidiClient>, user_context: String) -> Self {
+        Self {
+            client,
+            user_context: Some(user_context),
+        }
+    }
+
+    async fn dispose(&mut self) -> Result<(), flashbrowse_bidi::BidiError> {
+        let Some(uc) = self.user_context.as_deref() else {
+            return Ok(());
+        };
+        browser::remove_user_context(&self.client, uc).await?;
+        self.user_context = None;
+        Ok(())
+    }
+}
+
+impl Drop for BidiContextCleanup {
+    fn drop(&mut self) {
+        let Some(uc) = self.user_context.take() else {
+            return;
+        };
+        let client = Arc::clone(&self.client);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = flashbrowse_bidi::runtime::spawn(async move {
+                let _ = browser::remove_user_context(&client, &uc).await;
+            });
+        }));
+    }
+}
+
+struct BidiFaithfulRenderGuard {
+    intercept: BidiInterceptController,
+    resource_policy: ResourcePolicy,
+    restore_needed: Arc<AtomicBool>,
+    capture_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    armed: bool,
+}
+
+impl Drop for BidiFaithfulRenderGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let intercept = self.intercept.clone();
+        let patterns = blocked_patterns(self.resource_policy);
+        let restore_needed = Arc::clone(&self.restore_needed);
+        let Some(capture_lock) = self.capture_lock.take() else {
+            return;
+        };
+        let schedule = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let res = flashbrowse_bidi::runtime::spawn(async move {
+                match intercept.set_blocklist(patterns).await {
+                    Ok(()) => restore_needed.store(false, std::sync::atomic::Ordering::Release),
+                    Err(error) => {
+                        restore_needed.store(true, std::sync::atomic::Ordering::Release);
+                        tracing::warn!(target: "flashbrowse_core::session", %error, "deferred BiDi resource policy restoration failed");
+                    }
+                }
+                drop(capture_lock);
+            });
+            if let Err(error) = res {
+                self.restore_needed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                tracing::warn!(target: "flashbrowse_core::session", %error, "could not schedule BiDi resource policy restoration");
+            }
+        }));
+        if let Err(payload) = schedule {
+            self.restore_needed
+                .store(true, std::sync::atomic::Ordering::Release);
+            drop(self.capture_lock.take());
+            flashbrowse_bidi::runtime::discard_panic_payload(payload);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct BidiNetActivity {
+    inflight: Arc<std::sync::atomic::AtomicUsize>,
+    last_activity_ms: Arc<std::sync::atomic::AtomicU64>,
+    started_at_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+const HUNG_REQUEST_MS: u64 = 1000;
+
+impl BidiNetActivity {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn touch(&self) {
+        self.last_activity_ms
+            .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn reset(&self) {
+        self.inflight.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.touch();
+    }
+
+    fn start(&self) {
+        if self
+            .inflight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            self.started_at_ms
+                .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.touch();
+    }
+
+    fn finish(&self) {
+        let _ = self.inflight.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |v| Some(v.saturating_sub(1)),
+        );
+        self.touch();
+    }
+
+    fn idle(&self, quiet_ms: u64) -> bool {
+        if now_ms().saturating_sub(
+            self.last_activity_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ) < quiet_ms
+        {
+            return false;
+        }
+        let inflight = self.inflight.load(std::sync::atomic::Ordering::Relaxed);
+        if inflight == 0 {
+            return true;
+        }
+        now_ms().saturating_sub(
+            self.started_at_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ) >= HUNG_REQUEST_MS
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct BidiPopupTracker {
+    popups: Arc<Mutex<Vec<TargetInfo>>>,
+}
+
+impl BidiPopupTracker {
+    fn record(&self, info: TargetInfo) {
+        if info.opener_id.is_none() {
+            return;
+        }
+        if let Ok(mut list) = self.popups.lock() {
+            if let Some(pos) = list.iter().position(|t| t.target_id == info.target_id) {
+                if let Some(existing) = list.get_mut(pos) {
+                    *existing = info;
+                }
+            } else {
+                list.push(info);
+            }
+        }
+    }
+
+    fn take(&self, opener_id: &str, existing: &HashSet<String>) -> Option<TargetInfo> {
+        let mut list = self.popups.lock().ok()?;
+        let pos = list.iter().rposition(|t| {
+            t.opener_id.as_deref() == Some(opener_id) && !existing.contains(&t.target_id)
+        })?;
+        let picked = list.remove(pos);
+        list.retain(|t| {
+            t.opener_id.as_deref() != Some(opener_id) || existing.contains(&t.target_id)
+        });
+        Some(picked)
+    }
+}
+
+fn push_bounded<T>(buf: &Mutex<VecDeque<T>>, item: T) {
+    if let Ok(mut guard) = buf.lock() {
+        if guard.len() >= MAX_LOG_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(item);
+    }
+}
+
+async fn bidi_recv_until_stop<T: Clone>(
+    rx: &mut tokio::sync::broadcast::Receiver<T>,
+    stop: &mut tokio::sync::watch::Receiver<()>,
+) -> Option<T> {
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return None,
+            res = rx.recv() => match res {
+                Ok(v) => return Some(v),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+fn spawn_bidi_supervised(
+    client: &Arc<BidiClient>,
+    task: impl Future<Output = ()> + Send + 'static,
+) {
+    use futures_util::FutureExt;
+    let worker_client = client.clone();
+    let result = flashbrowse_bidi::runtime::spawn(async move {
+        if let Err(payload) = std::panic::AssertUnwindSafe(task).catch_unwind().await {
+            flashbrowse_bidi::runtime::discard_panic_payload(payload);
+            tracing::error!("Firefox BiDi event task failed; disconnecting session");
+            worker_client.shutdown();
+        }
+    });
+    if let Err(error) = result {
+        tracing::error!(%error, "could not start Firefox BiDi event task");
+        client.shutdown();
+    }
+}
+
+pub(super) struct BidiSession {
+    pub(super) firefox: Option<FirefoxProcess>,
+    pub(super) ws_url: String,
+    pub(super) client: Arc<BidiClient>,
+    pub(super) bidi_session_id: String,
+    pub(super) context_id: String,
+    pub(super) target_user_context: Option<String>,
+    pub(super) owned_user_context: Option<String>,
+    pub(super) resource_policy: ResourcePolicy,
+    pub(super) intercept: BidiInterceptController,
+    pub(super) faithful_render_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) faithful_render_restore_needed: Arc<AtomicBool>,
+    pub(super) driver: BiDiDriver,
+    pub(super) net: BidiNetActivity,
+    pub(super) action_map: ActionMap,
+    /// Role and accessible name per action ID, captured with the action map.
+    pub(super) action_labels: ActionLabels,
+    pub(super) title: String,
+    pub(super) url: String,
+    pub(super) last_tree: String,
+    pub(super) last_settle: Option<crate::observability::SettleBreakdown>,
+    pub(super) dialog_state: Arc<Mutex<DialogState>>,
+    pub(super) downloads: DownloadTracker,
+    pub(super) download_dir: PathBuf,
+    pub(super) popups: BidiPopupTracker,
+    pub(super) console_entries: Arc<Mutex<VecDeque<ConsoleEntry>>>,
+    pub(super) network_entries: Arc<Mutex<VecDeque<NetworkEntry>>>,
+    pub(super) extra_headers: HashMap<String, String>,
+    pub(super) _stop_tx: tokio::sync::watch::Sender<()>,
+}

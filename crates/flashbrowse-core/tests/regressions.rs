@@ -332,8 +332,7 @@ async fn unknown_method_returns_method_not_found() {
 /// (15 s per call) instead of failing fast.
 #[tokio::test]
 async fn failed_navigation_clears_the_action_map() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     use flashbrowse_core::{BrowserSession, SessionConfig};
@@ -626,6 +625,181 @@ async fn click_navigation_refreshes_header_and_tree() {
     assert!(b.contains("Page B title"), "header title must be B:\n{b}");
     assert!(b.contains("Beta body text"), "tree must be page B:\n{b}");
     assert!(!b.contains("Page A title"), "stale page A header:\n{b}");
+
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn iframe_content_appears_in_action_tree_click_and_markdown() {
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
+        return;
+    }
+    let mut session =
+        flashbrowse_core::BrowserSession::launch(flashbrowse_core::SessionConfig::default())
+            .await
+            .expect("launch Chrome");
+    let url = "data:text/html,<p>Before</p><iframe srcdoc=\"<p>IFRAME_TEXT</p><button onclick=&quot;document.body.append('FRAME_CLICKED')&quot;>IFRAME_BTN</button>\"></iframe><p>After</p>";
+    let tree = session.open(url).await.expect("open");
+
+    let body = tree.split("---\n").nth(1).unwrap_or(&tree);
+    let before = body.find("Before").expect("Before present");
+    let inside = body.find("IFRAME_TEXT").expect("IFRAME_TEXT present");
+    let btn = body
+        .find("[1] Button: \"IFRAME_BTN\"")
+        .expect("IFRAME_BTN present");
+    let after = body.find("After").expect("After present");
+    assert!(
+        before < inside && inside < btn && btn < after,
+        "iframe content out of document order:\n{tree}"
+    );
+
+    let after_click = session.click(1).await.expect("click inside iframe");
+    assert!(
+        after_click.contains("FRAME_CLICKED"),
+        "click inside iframe did not mutate frame DOM:\n{after_click}"
+    );
+
+    let md = session.extract_markdown().await.expect("extract markdown");
+    assert!(
+        md.contains("IFRAME_TEXT"),
+        "extract_markdown omitted iframe text:\n{md}"
+    );
+
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn nested_tree_default_open_shadow_root_and_clickable_div() {
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
+        return;
+    }
+    let mut session =
+        flashbrowse_core::BrowserSession::launch(flashbrowse_core::SessionConfig::default())
+            .await
+            .expect("launch Chrome");
+    let html = r#"<!doctype html>
+<html>
+<body>
+  <main>
+    <h1>Shadow Host</h1>
+    <div id="host"></div>
+    <div id="tap" onclick="this.textContent='Div Clicked'">Tap Div</div>
+  </main>
+  <script>
+    const host = document.getElementById('host');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<h2>Shadow Title</h2><p>Shadow body text</p><button onclick="this.textContent=\'Shadow Pressed\'">Shadow Action</button>';
+  </script>
+</body>
+</html>"#;
+    let url = format!("data:text/html,{}", html.replace('\n', ""));
+    let tree = session.open(&url).await.expect("open");
+    let body = tree.split("---\n").nth(1).unwrap_or(&tree);
+
+    assert!(
+        body.lines().any(|line| line.starts_with("  ")),
+        "expected nested indentation by default:\n{tree}"
+    );
+    assert!(
+        body.contains("Shadow Title")
+            && body.contains("Shadow body text")
+            && body.contains("Shadow Action"),
+        "open shadow root content missing from tree:\n{tree}"
+    );
+    assert_eq!(
+        body.matches("Tap Div").count(),
+        1,
+        "clickable div text should appear once:\n{tree}"
+    );
+
+    let tap_id = body
+        .lines()
+        .find(|line| line.contains("Tap Div"))
+        .and_then(|line| line.trim_start().strip_prefix('['))
+        .and_then(|rest| rest.split(']').next())
+        .and_then(|num| num.parse::<u32>().ok())
+        .expect("clickable div must have an action_id");
+
+    let after_tap = session.click(tap_id).await.expect("click non-ARIA div");
+    assert!(
+        after_tap.contains("Div Clicked"),
+        "clicking non-ARIA div did not run onclick handler:\n{after_tap}"
+    );
+
+    let md = session.extract_markdown().await.expect("extract markdown");
+    assert!(
+        md.contains("Shadow Title") && md.contains("Shadow body text"),
+        "extract_markdown omitted open shadow root content:\n{md}"
+    );
+
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn framework_add_event_listener_and_react_onclick_detection() {
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
+        return;
+    }
+    let mut session =
+        flashbrowse_core::BrowserSession::launch(flashbrowse_core::SessionConfig::default())
+            .await
+            .expect("launch Chrome");
+    let html = r#"<!doctype html><html><body>
+<div id="vue-div" style="cursor:pointer">Listener Div</div>
+<div id="react-div">React Div</div>
+<div id="fake-pointer" style="cursor:pointer">Not Clickable</div>
+<div id="wrap" style="cursor:pointer"><button id="real-btn">Real Btn</button></div>
+<script>
+const vueDiv = document.getElementById('vue-div');
+vueDiv.addEventListener('click', () => { vueDiv.textContent = 'Listener Fired'; });
+const reactDiv = document.getElementById('react-div');
+reactDiv.__reactProps$test = { onClick: () => {} };
+document.body.addEventListener('click', (e) => {
+  if (e.target === reactDiv) reactDiv.textContent = 'React Fired';
+});
+document.getElementById('wrap').addEventListener('click', () => {});
+</script></body></html>"#;
+    let url = format!("data:text/html,{}", html.replace('\n', ""));
+    let tree = session.open(&url).await.expect("open");
+    let body = tree.split("---\n").nth(1).unwrap_or(&tree);
+
+    let find_id = |needle: &str| -> Option<u32> {
+        body.lines()
+            .find(|l| l.contains(needle))
+            .and_then(|l| l.trim_start().strip_prefix('['))
+            .and_then(|r| r.split(']').next())
+            .and_then(|n| n.parse().ok())
+    };
+
+    let vue_id = find_id("Listener Div").expect("addEventListener div must get an action_id");
+    let react_id = find_id("React Div").expect("React __reactProps$ div must get an action_id");
+    assert!(
+        find_id("Not Clickable").is_none(),
+        "cursor:pointer without listener must not get an action_id:\n{body}"
+    );
+    assert!(
+        find_id("Real Btn").is_some(),
+        "Real Btn must stay actionable"
+    );
+    assert_eq!(
+        body.matches("Real Btn").count(),
+        1,
+        "wrapper around button must not duplicate button:\n{body}"
+    );
+
+    let after_vue = session.click(vue_id).await.expect("click listener div");
+    assert!(after_vue.contains("Listener Fired"), "{after_vue}");
+
+    let body2 = after_vue.split("---\n").nth(1).unwrap_or(&after_vue);
+    let react_id2 = body2
+        .lines()
+        .find(|l| l.contains("React Div"))
+        .and_then(|l| l.trim_start().strip_prefix('['))
+        .and_then(|r| r.split(']').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(react_id);
+    let after_react = session.click(react_id2).await.expect("click react div");
+    assert!(after_react.contains("React Fired"), "{after_react}");
 
     session.shutdown().await;
 }

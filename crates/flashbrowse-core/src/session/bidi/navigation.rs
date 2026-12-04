@@ -1,0 +1,473 @@
+use super::*;
+
+impl BidiSession {
+    pub(super) async fn refresh_title_url(&mut self) {
+        if let Ok(Value::String(s)) = self.driver.evaluate("document.title").await {
+            if !s.is_empty() {
+                self.title = s;
+            }
+        }
+        if let Ok(Value::String(s)) = self.driver.evaluate("location.href").await {
+            if !s.is_empty() {
+                self.url = s;
+            }
+        }
+    }
+
+    pub(super) async fn wait_for_popup_settle(&self) -> Result<(), CoreError> {
+        let deadline = {
+            let now = std::time::Instant::now();
+            now.checked_add(Duration::from_secs(5)).unwrap_or(now)
+        };
+        let mut previous = None;
+        let mut stable_since = std::time::Instant::now();
+        loop {
+            let state = self
+                .driver
+                .evaluate(SETTLE_DOM_STATS_JS)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string));
+            let now = std::time::Instant::now();
+            if let Some(state) = state {
+                let mut parts = state.split('|');
+                let complete = parts.next() == Some("complete");
+                let dom_signature = (
+                    parts.next().and_then(|v| v.parse::<usize>().ok()),
+                    parts.next().and_then(|v| v.parse::<usize>().ok()),
+                );
+                if !complete {
+                    previous = None;
+                    stable_since = now;
+                } else if previous != Some(dom_signature) {
+                    previous = Some(dom_signature);
+                    stable_since = now;
+                } else if now.duration_since(stable_since) >= Duration::from_millis(400) {
+                    break;
+                }
+            } else {
+                previous = None;
+                stable_since = now;
+            }
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    fn is_error_url(url: &str) -> bool {
+        url.starts_with("about:neterror")
+            || url.starts_with("about:certerror")
+            || url.starts_with("about:blocked")
+    }
+
+    pub(in crate::session) async fn open(&mut self, url: &str) -> Result<String, CoreError> {
+        self.open_with_raw_snapshot(url)
+            .await
+            .map(|(rendered, _)| rendered)
+    }
+
+    pub(in crate::session) async fn open_with_raw_snapshot(
+        &mut self,
+        url: &str,
+    ) -> Result<(String, Vec<AXNode>), CoreError> {
+        let _capture_lock = self.lock_faithful_render().await?;
+        let t_open = std::time::Instant::now();
+        let shadow_enabled = settle_shadow_enabled();
+
+        self.net.reset();
+        let t_nav = std::time::Instant::now();
+        let nav = match browsing_context::navigate(&self.client, &self.context_id, url, "complete")
+            .await
+        {
+            Ok(n) => n,
+            Err(err) => {
+                self.invalidate_tree();
+                // A BiDi transport or protocol failure, not a browser error
+                // page: `CoreError::Bidi` keeps a navigate timeout from
+                // reading as "the page failed to load".
+                return Err(CoreError::Bidi(err));
+            }
+        };
+        let nav_ms = t_nav.elapsed().as_millis() as u64;
+        self.url = if nav.url.is_empty() {
+            url.to_string()
+        } else {
+            nav.url
+        };
+        let t_titles = std::time::Instant::now();
+        self.refresh_title_url().await;
+        let mut title_url_ms = t_titles.elapsed().as_millis() as u64;
+
+        if Self::is_error_url(&self.url) {
+            self.invalidate_tree();
+            return Err(CoreError::NavigationFailed(self.url.clone()));
+        }
+
+        let mut raw_ax_nodes = 0usize;
+        let mut nodes: Vec<crate::tree::SemanticNode> = Vec::new();
+        let mut map = ActionMap::new();
+        let mut fingerprint = 0u64;
+        let mut poll_ms = 0u64;
+        let mut sleep_ms = 0u64;
+        let mut ax_fetch_ms = 0u64;
+        let mut compress_ms = 0u64;
+        let mut iterations = 0u64;
+        let mut ax_fetches = 0u64;
+        let mut exit_reason = "deadline";
+        let mut last_raw_nodes = Vec::new();
+
+        const QUIET_MS_STATIC: u64 = 250;
+        const QUIET_MS_DYNAMIC: u64 = 600;
+        const QUIET_MS_SMALL_TREE: u64 = 1200;
+        let deadline = {
+            let now = tokio::time::Instant::now();
+            now.checked_add(Duration::from_millis(15000)).unwrap_or(now)
+        };
+        let tick_ms: u64 = 100;
+        let mut last_change = tokio::time::Instant::now();
+        let mut prev_dom = (0u64, 0u64);
+        let mut saw_change = false;
+
+        loop {
+            iterations = iterations.saturating_add(1);
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let t_sleep = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(tick_ms)).await;
+            sleep_ms = sleep_ms.saturating_add(t_sleep.elapsed().as_millis() as u64);
+
+            let mut ready_state = String::from("loading");
+            let mut dom_count = 0u64;
+            let mut text_len = 0u64;
+            let mut provably_static = false;
+            let t_poll = std::time::Instant::now();
+            let cheap_expr = r#"(() => {
+  let count = 0;
+  let textLen = document.body ? document.body.innerText.length : 0;
+  const pending = [document];
+  while (pending.length) {
+    const root = pending.pop();
+    const els = root.querySelectorAll('*');
+    count += els.length;
+    for (const el of els) {
+      if (el.shadowRoot) {
+        textLen += (el.shadowRoot.textContent || '').length;
+        pending.push(el.shadowRoot);
+      }
+      if (el.tagName === 'IFRAME') {
+        try {
+          const cd = el.contentDocument;
+          if (cd && cd.body) {
+            textLen += (cd.body.innerText || '').length;
+            pending.push(cd);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+  const isStatic = document.scripts.length === 0 && document.querySelectorAll('iframe').length === 0 && !document.querySelector('meta[http-equiv=refresh]');
+  return `${document.readyState}|${count}|${textLen}|${isStatic}`;
+})()"#;
+            if let Ok(Value::String(s)) = self.driver.evaluate(cheap_expr).await {
+                let mut it = s.split('|');
+                ready_state = it.next().unwrap_or("loading").to_string();
+                dom_count = it.next().unwrap_or("0").parse().unwrap_or(0);
+                text_len = it.next().unwrap_or("0").parse().unwrap_or(0);
+                provably_static = it.next().unwrap_or("false") == "true";
+            }
+            poll_ms = poll_ms.saturating_add(t_poll.elapsed().as_millis() as u64);
+
+            let page_complete = ready_state.eq_ignore_ascii_case("complete");
+            let parsed = !ready_state.eq_ignore_ascii_case("loading");
+            if !parsed {
+                last_change = tokio::time::Instant::now();
+                continue;
+            }
+
+            let cheap_now = (dom_count, text_len);
+            if prev_dom == (0, 0) {
+                prev_dom = cheap_now;
+            } else if cheap_now != prev_dom {
+                prev_dom = cheap_now;
+                last_change = tokio::time::Instant::now();
+                saw_change = true;
+                continue;
+            }
+
+            let quiet_ms = if saw_change {
+                QUIET_MS_DYNAMIC
+            } else if raw_ax_nodes < 100 && !provably_static {
+                QUIET_MS_SMALL_TREE
+            } else {
+                QUIET_MS_STATIC
+            };
+            let quiet_enough = last_change.elapsed() >= Duration::from_millis(quiet_ms);
+            let tree_unready =
+                raw_ax_nodes == 0 || (raw_ax_nodes < 20 && dom_count >= 20 && !page_complete);
+            if !tree_unready && !quiet_enough {
+                continue;
+            }
+
+            let t_fetch = std::time::Instant::now();
+            let fresh = match self.driver.get_full_ax_tree().await {
+                Ok(nodes) => nodes,
+                Err(error) => {
+                    self.invalidate_tree();
+                    return Err(error);
+                }
+            };
+            ax_fetch_ms = ax_fetch_ms.saturating_add(t_fetch.elapsed().as_millis() as u64);
+            ax_fetches = ax_fetches.saturating_add(1);
+            let t_compress = std::time::Instant::now();
+            let raw_before = raw_ax_nodes;
+            raw_ax_nodes = fresh.len();
+            let (n2, m2) = compress(&fresh);
+            let fp2 = tree_fingerprint(&n2, &m2);
+            let same = raw_before == raw_ax_nodes && fp2 == fingerprint;
+            nodes = n2;
+            map = m2;
+            fingerprint = fp2;
+            compress_ms = compress_ms.saturating_add(t_compress.elapsed().as_millis() as u64);
+
+            let net_idle = self.net.idle(250);
+            let first_fetch = raw_before == 0;
+            let stable = same
+                && !nodes.is_empty()
+                && (page_complete || net_idle)
+                && (!first_fetch || !saw_change)
+                && quiet_enough
+                && !tree_unready;
+
+            last_raw_nodes = fresh;
+            if stable {
+                exit_reason = "settled";
+                break;
+            }
+            if !same {
+                last_change = tokio::time::Instant::now();
+                if raw_before > 0 {
+                    saw_change = true;
+                }
+            }
+        }
+
+        if exit_reason == "deadline" {
+            self.last_settle = Some(crate::observability::SettleBreakdown {
+                nav_ms,
+                poll_ms,
+                sleep_ms,
+                ax_fetch_ms,
+                compress_ms,
+                title_url_ms,
+                render_ms: 0,
+                iterations,
+                ax_fetches,
+                exit_reason: exit_reason.to_string(),
+                candidate_accept_ms: None,
+                legacy_tree_sha256: None,
+                candidate_tree_sha256: None,
+                shadow_diverged: None,
+                raw_ax_nodes: raw_ax_nodes as u64,
+                semantic_nodes: nodes.len() as u64,
+                mutation_count: None,
+                mutation_last_ms: None,
+                mutation_quiet_ms: None,
+                mutation_would_delay_candidate: None,
+            });
+            self.invalidate_tree();
+            return Err(CoreError::NavigationFailed(format!(
+                "page did not reach a stable accessibility tree within 15 seconds: {}",
+                self.url
+            )));
+        }
+
+        if nodes.is_empty() {
+            self.invalidate_tree();
+            return Err(CoreError::NavigationFailed(format!(
+                "page produced no accessibility content: {}",
+                self.url
+            )));
+        }
+
+        let t_titles_final = std::time::Instant::now();
+        self.refresh_title_url().await;
+        title_url_ms = title_url_ms.saturating_add(t_titles_final.elapsed().as_millis() as u64);
+        let t_render = std::time::Instant::now();
+        let rendered = render_nested(&self.title, &self.url, &nodes);
+        let render_ms = t_render.elapsed().as_millis() as u64;
+        let tree_hash = if shadow_enabled {
+            Some(sha256_hex(rendered.as_bytes()))
+        } else {
+            None
+        };
+        self.last_settle = Some(crate::observability::SettleBreakdown {
+            nav_ms,
+            poll_ms,
+            sleep_ms,
+            ax_fetch_ms,
+            compress_ms,
+            title_url_ms,
+            render_ms,
+            iterations,
+            ax_fetches,
+            exit_reason: exit_reason.to_string(),
+            candidate_accept_ms: None,
+            legacy_tree_sha256: tree_hash,
+            candidate_tree_sha256: None,
+            shadow_diverged: None,
+            raw_ax_nodes: raw_ax_nodes as u64,
+            semantic_nodes: nodes.len() as u64,
+            mutation_count: None,
+            mutation_last_ms: None,
+            mutation_quiet_ms: None,
+            mutation_would_delay_candidate: None,
+        });
+        let _ = t_open;
+        self.action_labels = build_action_labels(&nodes);
+        self.action_map = map;
+        self.last_tree = rendered.clone();
+        Ok((rendered, last_raw_nodes))
+    }
+
+    pub(in crate::session) async fn back(&mut self) -> Result<String, CoreError> {
+        let len = self
+            .driver
+            .evaluate("window.history.length")
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        if len <= 1 {
+            return Err(CoreError::NavigationFailed(
+                "no previous history entry".to_string(),
+            ));
+        }
+        self.net.reset();
+        browsing_context::traverse_history(&self.client, &self.context_id, -1)
+            .await
+            .map_err(|_| CoreError::NavigationFailed("no previous history entry".to_string()))?;
+        self.settle_after_history_nav().await
+    }
+
+    pub(in crate::session) async fn forward(&mut self) -> Result<String, CoreError> {
+        self.net.reset();
+        browsing_context::traverse_history(&self.client, &self.context_id, 1)
+            .await
+            .map_err(|_| CoreError::NavigationFailed("no next history entry".to_string()))?;
+        self.settle_after_history_nav().await
+    }
+
+    pub(in crate::session) async fn reload(
+        &mut self,
+        ignore_cache: bool,
+    ) -> Result<String, CoreError> {
+        self.net.reset();
+        // Firefox rejects `browsingContext.reload`'s `ignoreCache` argument, so
+        // a hard reload is expressed by bypassing the cache for this context
+        // around the reload instead.
+        if ignore_cache {
+            let _ = network::set_cache_behavior(
+                &self.client,
+                "bypass",
+                Some(&[self.context_id.as_str()]),
+            )
+            .await;
+        }
+        let reload_res = browsing_context::reload(&self.client, &self.context_id, "complete").await;
+        if ignore_cache {
+            let _ = network::set_cache_behavior(
+                &self.client,
+                "default",
+                Some(&[self.context_id.as_str()]),
+            )
+            .await;
+        }
+        reload_res?;
+        self.settle_after_history_nav().await
+    }
+
+    async fn settle_after_history_nav(&mut self) -> Result<String, CoreError> {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        self.wait_for_popup_settle().await?;
+        self.refresh_title_url().await;
+        if Self::is_error_url(&self.url) {
+            self.invalidate_tree();
+            return Err(CoreError::NavigationFailed(self.url.clone()));
+        }
+        self.rebuild_tree().await
+    }
+
+    pub(in crate::session) async fn wait_for(
+        &mut self,
+        condition: WaitCondition,
+        timeout_ms: u64,
+    ) -> Result<String, CoreError> {
+        let clamped = timeout_ms.clamp(100, 30_000);
+        let deadline = {
+            let now = tokio::time::Instant::now();
+            now.checked_add(Duration::from_millis(clamped))
+                .unwrap_or(now)
+        };
+        loop {
+            let matched = match &condition {
+                WaitCondition::Text(needle) => self
+                    .driver
+                    .get_full_ax_tree()
+                    .await
+                    .ok()
+                    .is_some_and(|nodes| {
+                        nodes.iter().any(|node| {
+                            node.name
+                                .as_ref()
+                                .is_some_and(|name| name.as_text().contains(needle))
+                        })
+                    }),
+                WaitCondition::Selector(selector) => {
+                    let sel_js = serde_json::to_string(selector)?;
+                    let expr = format!(
+                        r#"(() => {{
+      const sel = {sel_js};
+      const pending = [document];
+      while (pending.length) {{
+        const root = pending.pop();
+        try {{ if (root.querySelector(sel)) return true; }} catch (_) {{ return false; }}
+        for (const el of root.querySelectorAll('*')) {{
+          if (el.shadowRoot) pending.push(el.shadowRoot);
+        }}
+      }}
+      return false;
+    }})()"#
+                    );
+                    self.driver
+                        .evaluate(&expr)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                }
+                WaitCondition::UrlContains(part) => self
+                    .driver
+                    .evaluate("location.href")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(|s| s.contains(part.as_str())))
+                    .unwrap_or(false),
+                WaitCondition::NetworkIdle { quiet_ms } => self.net.idle(*quiet_ms),
+            };
+            if matched {
+                self.refresh_title_url().await;
+                return self.rebuild_tree().await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CoreError::NavigationFailed(format!(
+                    "wait_for timed out after {clamped} ms"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}

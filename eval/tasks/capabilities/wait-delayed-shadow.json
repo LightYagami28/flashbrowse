@@ -1,0 +1,12 @@
+{
+  "id": "wait-delayed-shadow",
+  "fixture": "delayed.html",
+  "goal": "Wait for the delayed shadow-DOM button labeled \"Activate shadow widget\" to appear using the wait tool, then click it.",
+  "success": [
+    {
+      "kind": "evaluate",
+      "expression": "document.getElementById('shadow-out').textContent === 'shadow-hydrated'"
+    }
+  ],
+  "max_turns": 6
+}

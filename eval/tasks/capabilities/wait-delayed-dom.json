@@ -1,0 +1,12 @@
+{
+  "id": "wait-delayed-dom",
+  "fixture": "delayed.html",
+  "goal": "Wait for the delayed button labeled \"Confirm delayed action\" to appear using the wait tool, then click it.",
+  "success": [
+    {
+      "kind": "evaluate",
+      "expression": "document.getElementById('out').textContent === 'delayed-done'"
+    }
+  ],
+  "max_turns": 6
+}

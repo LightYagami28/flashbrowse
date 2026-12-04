@@ -1,0 +1,882 @@
+//! Firefox WebDriver BiDi implementation of [`BrowserDriver`].
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use async_trait::async_trait;
+use flashbrowse_bidi::protocol::{browsing_context, network, script};
+use flashbrowse_bidi::BidiClient;
+use flashbrowse_cdp::protocol::accessibility::AXNode;
+use flashbrowse_cdp::protocol::page::Viewport;
+use futures_util::stream::{self, StreamExt};
+use serde_json::Value;
+
+use crate::driver::BrowserDriver;
+use crate::interceptor;
+use crate::observability_session::{url_matches, RouteRule};
+use crate::resource_policy::ResourcePolicy;
+use crate::CoreError;
+
+const BIDI_AX_SCRIPT: &str = include_str!("bidi_ax.js");
+
+/// Preload script that records closed shadow roots on their host element so
+/// [`BIDI_AX_SCRIPT`] can walk them. Chromium exposes closed shadow DOM in its
+/// accessibility tree, so the Firefox DOM walk has to see it too.
+pub(crate) const BIDI_CLOSED_SHADOW_PRELOAD: &str = include_str!("bidi_closed_shadow.js");
+
+/// Coordinates network blocking (`ResourcePolicy`) and custom `RouteRule` mocking
+/// over one WebDriver BiDi `network.addIntercept` for a browsing context.
+#[derive(Clone)]
+pub struct BidiInterceptController {
+    client: Arc<BidiClient>,
+    context_id: String,
+    state: Arc<Mutex<InterceptState>>,
+}
+
+#[derive(Default)]
+struct InterceptState {
+    intercept_id: Option<String>,
+    blocklist: Vec<String>,
+    routes: Vec<RouteRule>,
+}
+
+impl BidiInterceptController {
+    pub fn new(client: Arc<BidiClient>, context_id: String) -> Self {
+        Self {
+            client,
+            context_id,
+            state: Arc::new(Mutex::new(InterceptState::default())),
+        }
+    }
+
+    pub fn context_id(&self) -> &str {
+        &self.context_id
+    }
+
+    pub fn set_context_id(&mut self, context_id: String) {
+        self.context_id = context_id;
+    }
+
+    pub async fn set_blocklist(&self, patterns: Vec<String>) -> Result<(), CoreError> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::NavigationFailed("intercept lock poisoned".into()))?;
+            guard.blocklist = patterns;
+        }
+        let result = self.sync_intercept().await;
+        if result.is_err() {
+            self.clear_intercept().await;
+        }
+        result
+    }
+
+    /// Remove any active WebDriver BiDi intercept for this context immediately.
+    pub async fn clear_intercept(&self) {
+        let existing_id = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.intercept_id.take());
+        if let Some(id) = existing_id {
+            let _ = network::remove_intercept(&self.client, &id).await;
+        }
+    }
+
+    pub async fn add_route(&self, rule: RouteRule) -> Result<(), CoreError> {
+        if !(100..=599).contains(&rule.status) {
+            return Err(CoreError::NavigationFailed(format!(
+                "invalid route status {} (expected 100..=599)",
+                rule.status
+            )));
+        }
+        let ct = rule.content_type.trim();
+        if ct.is_empty() || !ct.is_ascii() || ct.bytes().any(|b| b.is_ascii_control()) {
+            return Err(CoreError::NavigationFailed(
+                "route content_type must be non-empty ASCII without control characters".into(),
+            ));
+        }
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::NavigationFailed("intercept lock poisoned".into()))?;
+            guard.routes.push(rule);
+        }
+        self.sync_intercept().await
+    }
+
+    pub fn list_routes(&self) -> Vec<RouteRule> {
+        self.state
+            .lock()
+            .map(|guard| guard.routes.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn clear_routes(&self) -> Result<(), CoreError> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::NavigationFailed("intercept lock poisoned".into()))?;
+            guard.routes.clear();
+        }
+        self.sync_intercept().await
+    }
+
+    /// Snapshot current `(routes, blocklist)` for fast event-loop matching.
+    pub fn snapshot_rules(&self) -> (Vec<RouteRule>, Vec<String>) {
+        self.state
+            .lock()
+            .map(|guard| (guard.routes.clone(), guard.blocklist.clone()))
+            .unwrap_or_default()
+    }
+
+    async fn sync_intercept(&self) -> Result<(), CoreError> {
+        let (needs_intercept, existing_id) = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::NavigationFailed("intercept lock poisoned".into()))?;
+            let needs = !guard.blocklist.is_empty() || !guard.routes.is_empty();
+            (needs, guard.intercept_id.clone())
+        };
+        if needs_intercept && existing_id.is_none() {
+            let id = network::add_intercept(
+                &self.client,
+                &["beforeRequestSent"],
+                Some(&[self.context_id.as_str()]),
+            )
+            .await?;
+            let stored = self
+                .state
+                .lock()
+                .map(|mut guard| guard.intercept_id = Some(id.clone()))
+                .is_ok();
+            if !stored {
+                let _ = network::remove_intercept(&self.client, &id).await;
+                return Err(CoreError::NavigationFailed(
+                    "intercept lock poisoned".into(),
+                ));
+            }
+        } else if !needs_intercept {
+            if let Some(id) = existing_id {
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.intercept_id = None;
+                }
+                let _ = network::remove_intercept(&self.client, &id).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Evaluate whether an intercepted BiDi request should be aborted, mocked, or continued.
+pub(crate) async fn handle_blocked_request(
+    controller: &BidiInterceptController,
+    client: &BidiClient,
+    params: &Value,
+) {
+    if params.get("isBlocked").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let Some(req_id) = params
+        .get("request")
+        .and_then(|r| r.get("request"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let url = params
+        .get("request")
+        .and_then(|r| r.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_document_navigation = params.get("navigation").and_then(Value::as_str).is_some();
+    let is_css = url.split('?').next().is_some_and(|p| p.ends_with(".css"));
+
+    let (routes, blocklist) = controller.snapshot_rules();
+    if let Some(rule) = routes.iter().find(|r| url_matches(&r.url_pattern, url)) {
+        if rule.abort {
+            if network::fail_request(client, req_id).await.is_err() {
+                let _ = network::continue_request(client, req_id).await;
+            }
+        } else if network::provide_response(
+            client,
+            req_id,
+            rule.status,
+            reason_phrase(rule.status),
+            &rule.content_type,
+            &rule.body,
+        )
+        .await
+        .is_err()
+        {
+            let _ = network::continue_request(client, req_id).await;
+        }
+        return;
+    }
+
+    if !is_document_navigation
+        && !is_css
+        && blocklist.iter().any(|pattern| url_matches(pattern, url))
+    {
+        if network::fail_request(client, req_id).await.is_err() {
+            let _ = network::continue_request(client, req_id).await;
+        }
+        return;
+    }
+
+    let _ = network::continue_request(client, req_id).await;
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+/// Firefox WebDriver BiDi implementation of [`BrowserDriver`].
+#[derive(Clone)]
+pub struct BiDiDriver {
+    client: Arc<BidiClient>,
+    context_id: Arc<RwLock<String>>,
+    snapshot: Arc<RwLock<DriverSnapshot>>,
+    intercept: BidiInterceptController,
+}
+
+#[derive(Clone, Debug)]
+pub struct BidiActionTarget {
+    pub context_id: String,
+    pub shared_id: String,
+}
+
+#[derive(Clone)]
+struct FrameOwner {
+    parent_context: String,
+    shared_id: String,
+}
+
+#[derive(Default)]
+struct DriverSnapshot {
+    next_backend_id: i64,
+    shared_backend_ids: HashMap<String, i64>,
+    targets: HashMap<i64, BidiActionTarget>,
+    frame_owners: HashMap<String, FrameOwner>,
+}
+
+#[derive(serde::Deserialize)]
+struct AxScriptResult {
+    nodes: Vec<AXNode>,
+    #[serde(default)]
+    targets: Vec<AxScriptTarget>,
+}
+
+#[derive(serde::Deserialize)]
+struct AxScriptTarget {
+    #[serde(rename = "backendId")]
+    backend_id: i64,
+    el: Value,
+}
+
+#[derive(serde::Deserialize)]
+struct ViewportSize {
+    width: f64,
+    height: f64,
+}
+
+#[derive(serde::Deserialize)]
+struct RectResult {
+    ok: bool,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default)]
+    left: f64,
+    #[serde(default)]
+    top: f64,
+    #[serde(default)]
+    width: f64,
+    #[serde(default)]
+    height: f64,
+}
+
+impl BiDiDriver {
+    pub fn new(
+        client: Arc<BidiClient>,
+        context_id: String,
+        intercept: BidiInterceptController,
+    ) -> Self {
+        Self {
+            client,
+            context_id: Arc::new(RwLock::new(context_id)),
+            snapshot: Arc::new(RwLock::new(DriverSnapshot::default())),
+            intercept,
+        }
+    }
+
+    fn current_context(&self) -> Result<String, CoreError> {
+        self.context_id
+            .read()
+            .map(|c| c.clone())
+            .map_err(|_| CoreError::NavigationFailed("context id lock poisoned".into()))
+    }
+
+    fn frame_owner(&self, context_id: &str) -> Result<Option<FrameOwner>, CoreError> {
+        self.snapshot
+            .read()
+            .map(|state| state.frame_owners.get(context_id).cloned())
+            .map_err(|_| CoreError::NavigationFailed("BiDi snapshot lock poisoned".into()))
+    }
+
+    pub fn action_target(&self, backend_id: i64) -> Result<BidiActionTarget, CoreError> {
+        self.snapshot
+            .read()
+            .map_err(|_| CoreError::NavigationFailed("BiDi snapshot lock poisoned".into()))?
+            .targets
+            .get(&backend_id)
+            .cloned()
+            .ok_or(CoreError::NoBackendId(0))
+    }
+
+    pub async fn call_backend_function(
+        &self,
+        backend_id: i64,
+        function_declaration: &str,
+        arguments: Vec<Value>,
+    ) -> Result<script::ScriptEvalResult, CoreError> {
+        let target = self.action_target(backend_id)?;
+        let capacity = arguments.len().checked_add(1).ok_or_else(|| {
+            CoreError::NavigationFailed("too many BiDi function arguments".into())
+        })?;
+        let mut bidi_arguments = Vec::with_capacity(capacity);
+        bidi_arguments.push(serde_json::json!({ "sharedId": target.shared_id }));
+        bidi_arguments.extend(arguments);
+        Ok(script::call_function(
+            &self.client,
+            &target.context_id,
+            function_declaration,
+            bidi_arguments,
+            false,
+        )
+        .await?)
+    }
+
+    /// Top-level viewport rectangle `(center_x, center_y, left, top, width, height)`.
+    ///
+    /// Scrolls the element into view first, which is what an action wants.
+    /// Geometry that must describe the page as it is right now (set-of-marks
+    /// boxes) uses [`Self::resolve_backend_rect_without_scrolling`] instead.
+    pub async fn resolve_backend_rect(
+        &self,
+        backend_id: i64,
+    ) -> Result<(f64, f64, f64, f64, f64, f64), CoreError> {
+        self.resolve_backend_rect_inner(backend_id, true).await
+    }
+
+    /// Same geometry as [`Self::resolve_backend_rect`] without scrolling
+    /// anything into view.
+    pub async fn resolve_backend_rect_without_scrolling(
+        &self,
+        backend_id: i64,
+    ) -> Result<(f64, f64, f64, f64, f64, f64), CoreError> {
+        self.resolve_backend_rect_inner(backend_id, false).await
+    }
+
+    async fn resolve_backend_rect_inner(
+        &self,
+        backend_id: i64,
+        scroll: bool,
+    ) -> Result<(f64, f64, f64, f64, f64, f64), CoreError> {
+        let target = self.action_target(backend_id)?;
+        let local = self.local_rect(backend_id, scroll).await?;
+        let (mut x, mut y, mut left, mut top) = (local.x, local.y, local.left, local.top);
+        let (width, height) = (local.width, local.height);
+
+        let mut current_context = target.context_id;
+        while let Some(owner) = self.frame_owner(&current_context)? {
+            let frame_rect = script::call_function(
+                &self.client,
+                &owner.parent_context,
+                if scroll {
+                    r#"function(el) {
+                      if (!el || !el.isConnected) return { ok: false };
+                      try { el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' }); } catch (_) {}
+                      const r = el.getBoundingClientRect();
+                      const cs = getComputedStyle(el);
+                      const left = r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+                      const top = r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+                      return { ok: r.width > 0 && r.height > 0, left, top };
+                    }"#
+                } else {
+                    r#"function(el) {
+                      if (!el || !el.isConnected) return { ok: false };
+                      const r = el.getBoundingClientRect();
+                      const cs = getComputedStyle(el);
+                      const left = r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+                      const top = r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+                      return { ok: r.width > 0 && r.height > 0, left, top };
+                    }"#
+                },
+                vec![serde_json::json!({ "sharedId": owner.shared_id })],
+                false,
+            )
+            .await?;
+            let offset: RectResult = serde_json::from_value(frame_rect.value)?;
+            if !offset.ok {
+                return Err(CoreError::NoBoxModel(0));
+            }
+            x += offset.left;
+            y += offset.top;
+            left += offset.left;
+            top += offset.top;
+            current_context = owner.parent_context;
+        }
+        Ok((x, y, left, top, width, height))
+    }
+
+    pub async fn resolve_backend_local_rect(
+        &self,
+        backend_id: i64,
+    ) -> Result<(f64, f64, f64, f64, f64, f64), CoreError> {
+        let rect = self.local_rect(backend_id, true).await?;
+        Ok((rect.x, rect.y, rect.left, rect.top, rect.width, rect.height))
+    }
+
+    /// Element rectangle in its own frame, optionally scrolled into view.
+    async fn local_rect(&self, backend_id: i64, scroll: bool) -> Result<RectResult, CoreError> {
+        let target = self.action_target(backend_id)?;
+        let rect = script::call_function(
+            &self.client,
+            &target.context_id,
+            if scroll {
+                r#"function(el) {
+                  if (!el || !el.isConnected) return { ok: false };
+                  try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+                  const r = el.getBoundingClientRect();
+                  return { ok: r.width > 0 && r.height > 0, x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, top: r.top, width: r.width, height: r.height };
+                }"#
+            } else {
+                r#"function(el) {
+                  if (!el || !el.isConnected) return { ok: false };
+                  const r = el.getBoundingClientRect();
+                  return { ok: r.width > 0 && r.height > 0, x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, top: r.top, width: r.width, height: r.height };
+                }"#
+            },
+            vec![serde_json::json!({ "sharedId": target.shared_id })],
+            false,
+        )
+        .await?;
+        let rect: RectResult = serde_json::from_value(rect.value)?;
+        if !rect.ok {
+            return Err(CoreError::NoBoxModel(0));
+        }
+        Ok(rect)
+    }
+
+    pub async fn viewport_size(&self) -> Result<(f64, f64), CoreError> {
+        let ctx = self.current_context()?;
+        self.viewport_size_for_context(&ctx).await
+    }
+
+    pub async fn viewport_size_for_context(
+        &self,
+        context_id: &str,
+    ) -> Result<(f64, f64), CoreError> {
+        let value = script::evaluate(
+            &self.client,
+            context_id,
+            "({ width: window.innerWidth, height: window.innerHeight })",
+            false,
+        )
+        .await?
+        .value;
+        let size: ViewportSize = serde_json::from_value(value)?;
+        Ok((size.width, size.height))
+    }
+}
+
+#[async_trait]
+impl BrowserDriver for BiDiDriver {
+    async fn set_resource_policy(&self, policy: ResourcePolicy) -> Result<(), CoreError> {
+        self.intercept
+            .set_blocklist(interceptor::blocked_patterns(policy))
+            .await
+    }
+
+    async fn set_blocklist(&self, patterns: Vec<String>) -> Result<(), CoreError> {
+        self.intercept.set_blocklist(patterns).await
+    }
+
+    async fn evaluate(&self, expression: &str) -> Result<Value, CoreError> {
+        let ctx = self.current_context()?;
+        let res = script::evaluate(&self.client, &ctx, expression, false).await?;
+        Ok(res.value)
+    }
+
+    async fn evaluate_awaiting_promise(&self, expression: &str) -> Result<Value, CoreError> {
+        let ctx = self.current_context()?;
+        let res = script::evaluate(&self.client, &ctx, expression, true).await?;
+        Ok(res.value)
+    }
+
+    async fn get_full_ax_tree(&self) -> Result<Vec<AXNode>, CoreError> {
+        let ctx = self.current_context()?;
+        let tree = browsing_context::get_tree(&self.client, Some(&ctx), None).await?;
+        let Some(root) = tree.into_iter().next() else {
+            return Err(CoreError::NavigationFailed(
+                "Firefox browsing context is missing".into(),
+            ));
+        };
+
+        fn flatten_contexts(
+            context: &browsing_context::ContextInfo,
+            parent: Option<&str>,
+            out: &mut Vec<(String, Option<String>)>,
+        ) {
+            out.push((context.context.clone(), parent.map(str::to_string)));
+            for child in &context.children {
+                flatten_contexts(child, Some(&context.context), out);
+            }
+        }
+
+        struct ContextSnapshot {
+            context_id: String,
+            parent_context: Option<String>,
+            nodes: Vec<AXNode>,
+            target_ids: HashMap<i64, (i64, String)>,
+        }
+
+        let mut contexts = Vec::new();
+        flatten_contexts(&root, None, &mut contexts);
+
+        // Fetch every context concurrently, then restore the depth-first order.
+        // The assembly below depends on that order (a parent has to be reachable
+        // before its children, and backend ids are handed out in iteration
+        // order), so the index travels with each fetch instead of relying on
+        // completion order. There is deliberately no cap on the number of
+        // contexts: skipping a frame would drop visible text.
+        const MAX_CONTEXT_CONCURRENCY: usize = 4;
+
+        struct FetchedContext {
+            snapshot: ContextSnapshot,
+            owner: Option<FrameOwner>,
+        }
+
+        let client: &BidiClient = &self.client;
+        let mut fetched: Vec<(usize, Result<FetchedContext, CoreError>)> =
+            stream::iter(contexts.into_iter().enumerate())
+                .map(|(index, (context_id, parent_context))| async move {
+                    let outcome: Result<FetchedContext, CoreError> = async {
+                        let owner_lookup = async {
+                            let Some(parent) = parent_context.as_deref() else {
+                                return Ok::<Option<FrameOwner>, CoreError>(None);
+                            };
+                            let owner =
+                                browsing_context::locate_frame_owner(client, parent, &context_id)
+                                    .await
+                                    .map_err(CoreError::from)?;
+                            let Some(shared_id) = owner else {
+                                return Err(CoreError::NavigationFailed(format!(
+                                    "Firefox could not locate frame owner for context {context_id}"
+                                )));
+                            };
+                            Ok(Some(FrameOwner {
+                                parent_context: parent.to_string(),
+                                shared_id,
+                            }))
+                        };
+                        let (result, owner) = tokio::join!(
+                            script::evaluate(client, &context_id, BIDI_AX_SCRIPT, false),
+                            owner_lookup
+                        );
+                        let result = result.map_err(CoreError::from)?;
+                        let mut snapshot: AxScriptResult = serde_json::from_value(result.value)?;
+                        let mut target_ids = HashMap::new();
+                        for target in snapshot.targets.drain(..) {
+                            let Some(shared_id) = target.el.get("sharedId").and_then(Value::as_str)
+                            else {
+                                continue;
+                            };
+                            target_ids.insert(target.backend_id, (0, shared_id.to_string()));
+                        }
+                        Ok(FetchedContext {
+                            snapshot: ContextSnapshot {
+                                context_id,
+                                parent_context,
+                                nodes: std::mem::take(&mut snapshot.nodes),
+                                target_ids,
+                            },
+                            owner: owner?,
+                        })
+                    }
+                    .await;
+                    (index, outcome)
+                })
+                .buffer_unordered(MAX_CONTEXT_CONCURRENCY)
+                .collect()
+                .await;
+
+        // Deterministic failure: report the first context that failed in
+        // depth-first order, not whichever finished first.
+        fetched.sort_by_key(|(index, _)| *index);
+
+        let mut snapshots = Vec::with_capacity(fetched.len());
+        let mut frame_owners = HashMap::new();
+        for (_, outcome) in fetched {
+            let fetched = outcome?;
+            if let Some(owner) = fetched.owner {
+                frame_owners.insert(fetched.snapshot.context_id.clone(), owner);
+            }
+            snapshots.push(fetched.snapshot);
+        }
+
+        let Some(root_context_id) = snapshots
+            .first()
+            .map(|snapshot| snapshot.context_id.clone())
+        else {
+            return Err(CoreError::NavigationFailed(
+                "Firefox browsing context tree is empty".into(),
+            ));
+        };
+        let mut reachable_contexts = std::collections::HashSet::new();
+        reachable_contexts.insert(root_context_id);
+        let mut visible_snapshots: Vec<ContextSnapshot> = Vec::with_capacity(snapshots.len());
+        let mut visible_frame_owners = HashMap::new();
+        for snapshot in snapshots {
+            let Some(parent_context) = snapshot.parent_context.as_deref() else {
+                reachable_contexts.insert(snapshot.context_id.clone());
+                visible_snapshots.push(snapshot);
+                continue;
+            };
+            if !reachable_contexts.contains(parent_context) {
+                continue;
+            }
+            let Some(owner) = frame_owners.get(&snapshot.context_id).cloned() else {
+                return Err(CoreError::NavigationFailed(format!(
+                    "Firefox frame owner is missing for context {}",
+                    snapshot.context_id
+                )));
+            };
+            let parent = visible_snapshots
+                .iter()
+                .find(|parent| parent.context_id == parent_context)
+                .ok_or_else(|| {
+                    CoreError::NavigationFailed(format!(
+                        "Firefox parent context is missing for frame {}",
+                        snapshot.context_id
+                    ))
+                })?;
+            let owner_backend = parent
+                .target_ids
+                .iter()
+                .find_map(|(local_id, (_, shared_id))| {
+                    (shared_id == &owner.shared_id).then_some(*local_id)
+                });
+            let owner_is_accessible = owner_backend.is_some_and(|backend_id| {
+                parent.nodes.iter().any(|node| {
+                    node.backend_node_id == Some(backend_id)
+                        && node
+                            .role
+                            .as_ref()
+                            .is_some_and(|role| role.as_text() == "Iframe")
+                })
+            });
+            if !owner_is_accessible {
+                let visibility = script::call_function(
+                    &self.client,
+                    &owner.parent_context,
+                    r#"function(el) {
+                      if (!el || !el.isConnected) return false;
+                      for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+                        const style = node.ownerDocument.defaultView.getComputedStyle(node);
+                        if (node.hidden || node.getAttribute('aria-hidden') === 'true' ||
+                            style.display === 'none' || style.visibility === 'hidden' ||
+                            style.visibility === 'collapse') return false;
+                      }
+                      const rect = el.getBoundingClientRect();
+                      return rect.width > 0 && rect.height > 0;
+                    }"#,
+                    vec![serde_json::json!({ "sharedId": owner.shared_id })],
+                    false,
+                )
+                .await?;
+                if visibility.value.as_bool() == Some(true) {
+                    return Err(CoreError::NavigationFailed(format!(
+                        "visible Firefox frame owner is missing from the accessibility snapshot for context {}",
+                        snapshot.context_id
+                    )));
+                }
+                continue;
+            }
+            reachable_contexts.insert(snapshot.context_id.clone());
+            visible_frame_owners.insert(snapshot.context_id.clone(), owner);
+            visible_snapshots.push(snapshot);
+        }
+
+        let mut state = self
+            .snapshot
+            .write()
+            .map_err(|_| CoreError::NavigationFailed("BiDi snapshot lock poisoned".into()))?;
+        let mut next_backend_id = state.next_backend_id.max(1);
+        let previous_backend_ids = state.shared_backend_ids.clone();
+        drop(state);
+        let mut action_targets = HashMap::new();
+        let mut shared_backend_ids = HashMap::new();
+
+        for snapshot in &mut visible_snapshots {
+            for (global_id, shared_id) in snapshot.target_ids.values_mut() {
+                let assigned = match previous_backend_ids.get(shared_id) {
+                    Some(id) => *id,
+                    None => {
+                        let id = next_backend_id;
+                        next_backend_id = next_backend_id.checked_add(1).ok_or_else(|| {
+                            CoreError::NavigationFailed("BiDi action ID space exhausted".into())
+                        })?;
+                        id
+                    }
+                };
+                *global_id = assigned;
+                shared_backend_ids.insert(shared_id.clone(), assigned);
+                action_targets.insert(
+                    assigned,
+                    BidiActionTarget {
+                        context_id: snapshot.context_id.clone(),
+                        shared_id: shared_id.clone(),
+                    },
+                );
+            }
+            for node in &mut snapshot.nodes {
+                let old_id = node.node_id.clone();
+                node.node_id = format!("{}:{old_id}", snapshot.context_id);
+                for child_id in &mut node.child_ids {
+                    *child_id = format!("{}:{child_id}", snapshot.context_id);
+                }
+                if let Some(local_id) = node.backend_node_id {
+                    node.backend_node_id = snapshot
+                        .target_ids
+                        .get(&local_id)
+                        .map(|(global_id, _)| *global_id);
+                }
+            }
+        }
+
+        let mut nodes = Vec::new();
+        let mut node_index_by_backend = HashMap::new();
+        let mut root_children_by_context = HashMap::new();
+        for snapshot in &visible_snapshots {
+            let is_top_context = snapshot.parent_context.is_none();
+            for node in &snapshot.nodes {
+                if !is_top_context
+                    && node
+                        .role
+                        .as_ref()
+                        .is_some_and(|role| role.as_text() == "RootWebArea")
+                {
+                    root_children_by_context
+                        .insert(snapshot.context_id.clone(), node.child_ids.clone());
+                    continue;
+                }
+                if let Some(backend_id) = node.backend_node_id {
+                    node_index_by_backend.insert(backend_id, nodes.len());
+                }
+                nodes.push(node.clone());
+            }
+        }
+
+        for snapshot in &visible_snapshots {
+            let Some(parent_context) = snapshot.parent_context.as_deref() else {
+                continue;
+            };
+            let Some(owner) = visible_frame_owners.get(&snapshot.context_id) else {
+                continue;
+            };
+            let frame_backend = visible_snapshots
+                .iter()
+                .find(|parent| parent.context_id == parent_context)
+                .and_then(|parent| {
+                    parent
+                        .target_ids
+                        .iter()
+                        .find_map(|(_, (global_id, shared_id))| {
+                            (shared_id == &owner.shared_id).then_some(*global_id)
+                        })
+                });
+            let Some(frame_backend) = frame_backend else {
+                return Err(CoreError::NavigationFailed(format!(
+                    "visible Firefox frame owner disappeared for context {}",
+                    snapshot.context_id
+                )));
+            };
+            let Some(frame_index) = node_index_by_backend.get(&frame_backend).copied() else {
+                return Err(CoreError::NavigationFailed(format!(
+                    "visible Firefox frame node is missing for context {}",
+                    snapshot.context_id
+                )));
+            };
+            let Some(child_ids) = root_children_by_context.get(&snapshot.context_id) else {
+                return Err(CoreError::NavigationFailed(format!(
+                    "Firefox frame document root is missing for context {}",
+                    snapshot.context_id
+                )));
+            };
+            let Some(frame_node) = nodes.get_mut(frame_index) else {
+                return Err(CoreError::NavigationFailed(
+                    "Firefox frame node index is invalid".into(),
+                ));
+            };
+            frame_node.child_ids.extend(child_ids.iter().cloned());
+        }
+
+        state = self
+            .snapshot
+            .write()
+            .map_err(|_| CoreError::NavigationFailed("BiDi snapshot lock poisoned".into()))?;
+        state.next_backend_id = next_backend_id;
+        state.shared_backend_ids = shared_backend_ids;
+        state.targets = action_targets;
+        state.frame_owners = visible_frame_owners;
+        Ok(nodes)
+    }
+
+    async fn capture_screenshot(&self, full_page: bool) -> Result<String, CoreError> {
+        let ctx = self.current_context()?;
+        let origin = if full_page { "document" } else { "viewport" };
+        let data = browsing_context::capture_screenshot(&self.client, &ctx, origin, None).await?;
+        Ok(data)
+    }
+
+    async fn capture_screenshot_clipped(
+        &self,
+        full_page: bool,
+        clip: Option<Viewport>,
+    ) -> Result<String, CoreError> {
+        let ctx = self.current_context()?;
+        let origin = if full_page && clip.is_none() {
+            "document"
+        } else {
+            "viewport"
+        };
+        let box_clip = clip.map(|v| browsing_context::BoxClip {
+            x: v.x,
+            y: v.y,
+            width: v.width,
+            height: v.height,
+        });
+        let data =
+            browsing_context::capture_screenshot(&self.client, &ctx, origin, box_clip).await?;
+        Ok(data)
+    }
+}

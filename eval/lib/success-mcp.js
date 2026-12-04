@@ -12,11 +12,12 @@ function criterionExpression(criterion) {
     if (criterion.includes != null) {
       return `(() => { const el = document.querySelector(${sel}); if (!el) return false; return el.innerText.includes(${JSON.stringify(criterion.includes)}); })()`;
     }
-    return `(() => !!document.querySelector(${sel}))()`;
+    return "false";
   }
   if (kind === "element_state") {
+    if (criterion.equals == null) return "false";
     const prop = criterion.prop ?? "value";
-    const want = JSON.stringify(criterion.equals ?? "");
+    const want = JSON.stringify(criterion.equals);
     return `(() => { const el = document.querySelector(${sel}); if (!el) return false; const p = ${JSON.stringify(prop)}; let v; if (p === "value") v = el.value; else if (p === "checked") v = String(el.checked); else v = el.getAttribute(p) ?? ""; return String(v) === ${want}; })()`;
   }
   if (kind === "evaluate") {
@@ -26,6 +27,9 @@ function criterionExpression(criterion) {
 }
 
 export async function checkSuccessMcp(mcp, criteria) {
+  if (!Array.isArray(criteria) || criteria.length === 0) {
+    return { ok: false, failures: ["task has no success criteria"] };
+  }
   const failures = [];
   for (const c of criteria ?? []) {
     const expression = criterionExpression(c);
