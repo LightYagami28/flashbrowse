@@ -15,6 +15,25 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
   followed by a space ends a plain scalar. GitHub rejected the workflow before
   any job could start. The step is now a literal block scalar and the command
   is unchanged.
+- The macOS CI leg failed in the Firefox BiDi download test. The test server
+  read the request from a socket that had inherited `O_NONBLOCK` from the
+  non-blocking listener, which macOS does and Linux does not, so the request
+  was parsed as an empty one and the download URL was answered with a 404.
+  Firefox never started the download and no download event was emitted. The
+  accepted socket is now put back into blocking mode, a request is read to
+  its end, and every connection is served by its own worker.
+- The Windows CI leg could hang until the job timeout. The persistent session
+  tests waited for a CLI invocation with no limit, so a CLI that never
+  finished blocked the whole test binary for 45 minutes and left nothing in
+  the log. Every such invocation now has a deadline, the output is collected
+  as it arrives, and a pipe that stays open after the CLI exited is reported
+  as its own condition instead of looking like an empty output.
+- The macOS CI leg failed in the marks screenshot test. The assertion compared
+  the channels of the pixel at the centre of the clip in `u8` arithmetic, and
+  the white label text of the button overflows a `u8` when ten is added to
+  its green and blue channels. The comparison now runs in `u16` and looks for
+  a red-dominant pixel anywhere in the clip, which is what the test is about:
+  the clip has to show the button and not the grey spacer.
 
 ## [1.7.0] - 2026-12-03
 
