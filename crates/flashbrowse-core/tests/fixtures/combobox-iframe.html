@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Iframe combobox</title></head>
+<body>
+  <!-- The spacer pushes the frame down, so a click sent at frame-local
+       coordinates interpreted as top-frame coordinates lands on this
+       paragraph instead of the option. -->
+  <p style="height:140px">Before</p>
+  <iframe
+    style="width:420px;height:220px;border:0"
+    title="Frame with the combobox"
+    srcdoc="
+<!doctype html><html><body>
+<button id='t' role='combobox' aria-haspopup='listbox' aria-expanded='false' aria-controls='lb'>Choose a country</button>
+<div id='lb' role='listbox' hidden>
+  <div role='option' data-value='fr'>France</div>
+  <div role='option' data-value='jp'>Japan</div>
+</div>
+<script>
+const t = document.getElementById('t');
+const lb = document.getElementById('lb');
+t.addEventListener('click', function () {
+  if (lb.hasAttribute('hidden')) {
+    lb.removeAttribute('hidden');
+    t.setAttribute('aria-expanded', 'true');
+  } else {
+    lb.setAttribute('hidden', '');
+    t.setAttribute('aria-expanded', 'false');
+  }
+});
+for (const o of lb.querySelectorAll('[role=option]')) {
+  o.addEventListener('click', function () {
+    window.__selected = o.getAttribute('data-value');
+    t.textContent = o.textContent;
+    lb.setAttribute('hidden', '');
+    t.setAttribute('aria-expanded', 'false');
+  });
+}
+</script>
+</body></html>"
+  ></iframe>
+  <p>After</p>
+</body>
+</html>

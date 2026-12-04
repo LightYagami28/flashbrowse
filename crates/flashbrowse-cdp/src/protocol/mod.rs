@@ -6,9 +6,15 @@
 
 pub mod accessibility;
 pub mod browser;
+pub mod css;
 pub mod dom;
+pub mod emulation;
+pub mod fetch;
 pub mod input;
 pub mod network;
 pub mod page;
 pub mod runtime;
 pub mod target;
+
+#[cfg(test)]
+mod wire_names;

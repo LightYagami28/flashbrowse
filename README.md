@@ -1,360 +1,447 @@
 <p align="center">
-  <img src="assets/icon.png" alt="flashbrowse icon" width="128" height="128">
+  <img src="https://raw.githubusercontent.com/nhrbuilds/flashbrowse/main/assets/icon.png" alt="flashbrowse icon" width="128" height="128">
 </p>
 
 # flashbrowse
 
-Industrial-grade, single-binary, headless browser controller and token-compression
-engine written in pure Rust - built for LLM agents.
+A single-binary browser controller and token-compression engine for LLM agents,
+written in Rust. Official documentation is at [nhrdev.com/flashbrowse/docs](https://nhrdev.com/flashbrowse/docs).
 
-- Zero Python/Node/JVM. No Playwright/Puppeteer/Selenium shims.
-- Raw CDP JSON-RPC 2.0 over WebSocket (browser-level `flatten` sessions).
-- AXTree-first compression: **3x - 23x fewer tokens** than Playwright/Puppeteer
-  accessibility snapshots (and 75-99% less than raw HTML on content pages).
-- Native MCP stdio server for Claude Code, Cursor, Codex.
-- **Faster** than Playwright *and* Puppeteer on the agent loop.
+- Uses Chrome through the Chrome DevTools Protocol (default, with POSIX pipe
+  transport where supported and WebSocket transport for attachment and
+  persistent sessions) or Firefox natively through WebDriver BiDi (`--engine firefox`).
+- Compresses the accessibility tree into an action-oriented text view while
+  preserving visible content and document order.
+- Provides a native MCP stdio server for Claude Code, Cursor, Codex, and other
+  MCP clients.
+- Runs without Python, Node, or JVM dependencies. Chrome or Firefox is a
+  separate system dependency: `flashbrowse setup` downloads a managed Chrome
+  for Testing build, or point flashbrowse at an installed Chrome or Firefox.
 
-> **Honest limits.** Stealth defeats naive bots, not determined fingerprinting
-> (Canvas/Audio/TLS entropy remain). `select` matches text/value. Markdown
-> extraction is lightweight. `flashbrowse setup` fetches managed Chrome (~120 MB
-> once). See `RELEASE.md` and the benchmarks below.
+Stealth helps with basic bot checks, but does not hide canvas, audio, or TLS
+fingerprints. `select` matches an option's text or value. Markdown extraction
+is lightweight and does not replace a full article parser.
 
-Workspace layout:
+Firefox WebDriver BiDi sessions are available via `--engine firefox` (or
+`FLASHBROWSE_ENGINE=firefox`), `--firefox-path`/`FIREFOX_PATH`, and `--bidi-url`,
+launching headless Firefox directly without `geckodriver`. See the
+[usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
+and [architecture guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/architecture.md).
 
-```text
-crates/flashbrowse-cdp    CDP client, launcher, transport, protocol types
-crates/flashbrowse-bidi   Firefox BiDi groundwork (discovery; engine not live yet)
-crates/flashbrowse-core   session, stealth, interceptor, tree compression, actions
-crates/flashbrowse-mcp    MCP JSON-RPC stdio server
-crates/flashbrowse-cli    CLI binary (`flashbrowse`)
-scripts/soak.mjs          long-running soak/load harness
-```
+## Install
 
-## Install (one script)
+macOS and Linux:
 
-macOS / Linux:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nhrbuilds/flashbrowse/main/install.sh | sh
 ```
 
-Windows (PowerShell):
+Windows PowerShell:
+
 ```powershell
 irm https://raw.githubusercontent.com/nhrbuilds/flashbrowse/main/install.ps1 | iex
 ```
 
-Then (browser once - or skip if you already have Chrome):
+If Chrome is already installed, `flashbrowse setup` is optional. Otherwise,
+download managed Chrome once, then open a page or start the MCP server:
+
 ```sh
-flashbrowse setup                          # Chrome-for-Testing -> ~/.cache/flashbrowse/chrome (~120MB)
-flashbrowse open https://example.com       # just works
-flashbrowse mcp                            # stdio server for Claude Code / Cursor / Codex
+flashbrowse setup
+flashbrowse open https://example.com
+flashbrowse mcp
 ```
 
-**No signing or notarization is required.** Like any normal CLI binary:
-`curl | sh`, `npm i -g flashbrowse`, `cargo install flashbrowse` and
-`brew install flashbrowse` all work out of the box. (macOS Gatekeeper only
-blocks files that a *browser* marked with the quarantine attribute; the
-installer clears it for you.) See `RELEASE.md` for the details.
+Firefox is not installed by `flashbrowse setup`. Install Firefox separately,
+then select it for a command with `--engine firefox` or set
+`FLASHBROWSE_ENGINE=firefox` for an MCP server. Pass `--firefox-path` or
+`FIREFOX_PATH` when it is not discoverable on `PATH`.
+
+On Linux, `flashbrowse setup` downloads a browser binary but installs no system
+packages. Chrome needs its own shared libraries, and the section below lists
+them. macOS and Windows need nothing extra for the browser.
+
+Or install from this repository with Cargo:
+
+```sh
+cargo install --locked --git https://github.com/nhrbuilds/flashbrowse flashbrowse-cli
+```
+
+flashbrowse is not published on crates.io, npm, or Homebrew.
+
+See the [official documentation](https://nhrdev.com/flashbrowse/docs) or the repository
+[usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
+for CLI commands, browser profiles, contexts, files, dialogs, and MCP setup.
+
+## Requirements and platform support
+
+These are runtime requirements for the prebuilt `flashbrowse` binaries, not the
+development setup for this repository.
+
+- **Native release targets:** Linux x86_64 and aarch64 with glibc 2.39 or newer,
+  macOS x86_64 and arm64, and Windows x86_64. The glibc requirement applies only
+  to Linux.
+- **Browser:** Chrome or Chromium (default, or managed Chrome for Testing from
+  `flashbrowse setup`), or Firefox with `--engine firefox` (WebDriver BiDi).
+  CI provisions Firefox 161.0 for integration coverage. Chrome benchmarks and
+  soaks recorded here used Chrome 147.
+
+The Linux binaries are dynamically linked to glibc. They are not fully static
+binaries.
+
+## Native runtime packages
+
+Two separate things need system libraries, and neither installs the other.
+
+`flashbrowse` itself is small: it links glibc, `libgcc_s`, and `libm`. Chrome is a
+much larger dependency that links its own set. `flashbrowse setup` downloads a
+browser binary and unpacks it; it does not install packages, and installing
+Chrome does not install `flashbrowse`'s libraries. On a minimal Linux image you
+need both lists.
+
+`flashbrowse doctor` honors `--chrome-path`/`CHROME_PATH`, launches a browser
+session, and checks its version. This catches binaries that print a version but
+cannot start a session. If `flashbrowse open` still fails with
+`Chromium exited before publishing DevTools WebSocket URL`, check the libraries
+directly:
+
+```sh
+ldd ~/.cache/flashbrowse/chrome/chrome-headless-shell | grep 'not found'
+```
+
+**Arch Linux, x64 or arm64:**
+
+```sh
+sudo pacman -Syu --needed --noconfirm glibc libgcc alsa-lib at-spi2-core dbus glib2 libdrm \
+  expat libffi mesa nspr nss pcre2 systemd-libs util-linux-libs libx11 libxau \
+  libxcb libxcomposite libxdamage libxdmcp libxext libxfixes libxi libxkbcommon \
+  libxrandr libxrender zlib fontconfig ttf-liberation
+```
+
+For text layout in screenshots and PDFs, install `fontconfig` and at least one
+general-purpose font package. In a local 300x60 heading fixture, the PNG was
+1424 bytes without a system font and 1623 bytes with one; other pages and fonts
+will differ. For example, Arch users can install `noto-fonts`.
+
+**Ubuntu or Debian, x64 or arm64:**
+
+```sh
+sudo apt-get update
+sudo apt-get install -y libglib2.0-0t64 libnss3 libnspr4 libatk1.0-0t64 \
+  libatk-bridge2.0-0t64 libatspi2.0-0t64 libdbus-1-3 libexpat1 libgbm1 libx11-6 \
+  libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 \
+  libxrandr2 libasound2t64 libudev1 libdrm2 libxrender1 libxau6 libxdmcp6 libxi6 \
+  libpcre2-8-0 libffi8 libgcc-s1 zlib1g libmount1 libsystemd0 libblkid1 \
+  fontconfig fonts-liberation
+getconf GNU_LIBC_VERSION
+```
+
+The reported glibc version must be 2.39 or newer. The install command does not
+make an older distribution meet that minimum; install glibc 2.39 or newer and the
+package providing `libgcc_s.so.1`. Linux musl is not supported by the prebuilt
+GNU executables.
+
+The `*t64` names are the 64-bit `time_t` transition on Ubuntu 24.04 and Debian 13.
+On Ubuntu 22.04 and Debian 12, drop the `t64` suffix: `libglib2.0-0`,
+`libatk1.0-0`, `libatk-bridge2.0-0`, `libatspi2.0-0`, `libasound2`.
+
+The Debian package names above are not valid input for Fedora or openSUSE.
+Use the package names and commands for the RPM distribution (`dnf` or
+`zypper`), then run `flashbrowse doctor` to verify Chrome can start.
+`flashbrowse setup` does not install system packages or manage a distro
+dependency manifest.
+
+**macOS:** The executable and the browser use only macOS system libraries
+(`/usr/lib`, `/System/Library/Frameworks`, and the browser's own bundled
+`libvk_swiftshader`/`libvulkan`/`libEGL`/`libGLESv2`). No extra system package is
+required, with no Homebrew or MacPorts dependency.
+
+**Windows x64:** `flashbrowse.exe` uses the Microsoft Visual C++ runtime, so the
+x64 redistributable is required. Install it if it is missing:
+
+```powershell
+winget install --id Microsoft.VCRedist.2015+.x64 --exact
+```
+
+See Microsoft's [latest supported Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) for the official download and details.
+
+On Linux musl, Windows arm64, or another unsupported target, install a compatible
+`flashbrowse` executable separately, or build from source ([below](#build-from-source)).
 
 ## Build from source
 
 ```sh
 git clone https://github.com/nhrbuilds/flashbrowse
-cargo build --release        # single binary, LTO+strip
+cd flashbrowse
+cargo build --release
 ./target/release/flashbrowse setup
 ./target/release/flashbrowse open https://example.com
 ```
 
-Requires a Chromium: use `flashbrowse setup` (managed), a system
-`google-chrome-stable`/`google-chrome`/`chromium` on PATH, or
-`CHROME_PATH=/path/to/chrome`.
+Chrome discovery checks `--chrome-path`, `CHROME_PATH`, and `CHROME_BINARY`
+before system and managed installations. Set `CHROME_PATH=/path/to/chrome`
+when Chrome is installed outside the usual locations.
 
----
+The release configuration prioritizes binary size with `opt-level = "z"`, LTO,
+one codegen unit, and symbol stripping. The ZIP Zopfli encoder and tar
+extended-attribute support are disabled. ZIP DEFLATE reading and update archive
+handling remain available. Panic unwinding is retained for recovery paths. The
+repository does not contain a matched v1.4.0 and v1.5.0 executable-size
+measurement, so it does not claim a measured release-to-release size reduction.
+See [release notes](https://github.com/nhrbuilds/flashbrowse/blob/main/CHANGELOG.md)
+and [release checks](https://github.com/nhrbuilds/flashbrowse/blob/main/RELEASE.md).
 
-## Commands
+## What changed in v1.7.0
 
-```text
-flashbrowse setup                    # download managed Chrome-for-Testing (~120 MB, once)
-flashbrowse open <url>               # compressed action tree (ephemeral browser)
-flashbrowse open <url> --session-id s1   # ...and keep the browser alive
-flashbrowse act <id> --session-id s1 --action click --value ...
-flashbrowse dump <url> --format markdown|axtree|raw
-flashbrowse bench <url>              # latency + token self-measurement
-flashbrowse mcp                      # MCP stdio server for Claude Code / Cursor / Codex
-flashbrowse close --session-id s1    # stop a persistent browser
+- **Firefox became a first-class engine.** `--engine firefox` (or
+  `FLASHBROWSE_ENGINE=firefox`) drives a managed headless Firefox over
+  native WebDriver BiDi, with no geckodriver and no second browser binary to
+  install by hand. The whole action set is wired: open, act, fill_form,
+  select, drag_and_drop, upload_files, wait_for, navigation, screenshots and
+  PDF export, tabs and popups, isolated browser contexts, console and network
+  logs, route mocking, emulation, permissions, native dialogs, storage state,
+  and persistent detach and re-attach. Chrome over CDP stays the default.
+- **Set-of-marks screenshots.** `browser_screenshot` accepts `marks: true` and
+  returns a PNG with a numbered tag drawn on every action id that intersects
+  the capture, plus the list of those marks. The numbers are the `action_id`
+  values `browser_act` accepts, so a vision model can act on what it sees.
+  Labels are composited after the capture, so the page, the accessibility
+  tree, and later screenshots are untouched.
+- **Framework comboboxes.** `select` now drives `role="combobox"` controls
+  and wrappers around them, including options inside open shadow roots and
+  comboboxes that only render options after typing. A text that matches no
+  option is an error, not a silent no-op.
+- **Evidence.** Paired 30-minute Chrome and Firefox soaks ran against the
+  published binary with 0 errors on both engines and the leak gate passed.
+  Those are reliability runs. They are not a matched accuracy or performance
+  benchmark, and the README says so wherever it reports them.
 
-flashbrowse doctor                   # environment diagnostics (exit 1 on failure)
-flashbrowse doctor --json            # same, machine readable
-flashbrowse stats                    # latency / token / error stats from the metrics trail
-flashbrowse stats --limit 500 --json
-flashbrowse update                   # check for a newer release
-flashbrowse update --check           # report only, no install instructions
-```
+The [usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
+describes the supported browser and MCP features. The [benchmark report](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/benchmarks.md) separates historical
+measurements, release results, and development soaks.
 
-Global flags: `--chrome-path <p>`, `--text-only`, `--full-render`,
-`--resource-policy agent-default|text-only|full-render`, `--verbose`,
-`--log-format text|json`.
+## Project structure
 
-The scheme is optional, like an address bar: `flashbrowse open example.com`
-uses `https://`, while local hosts (`localhost:3000`, `127.0.0.1`, `::1`,
-`*.local`, RFC1918 addresses) use `http://` because a dev server is plain HTTP
-in practice. An explicit scheme is never rewritten. Anything that cannot be a
-URL (a search query, a bare path) fails with the fix in the message instead of
-a CDP error. `dump` and `bench` resolve the same way. MCP `browser_open`
-resolves the same way too, then still applies its allowlist (`http`, `https`,
-`data`, `about:blank`; `file://` stays CLI-only).
+The workspace uses Rust modules organized around responsibilities rather than a
+single large session or tool file:
 
-Precedence: `--resource-policy` > `--full-render` / `--text-only` >
-`FLASHBROWSE_RESOURCE_POLICY` > `agent-default`. Conflicting flags fail
-loudly rather than silently picking one.
-
-**One MCP for hands and eyes:** after `browser_open` / `browser_act`, call
-`browser_screenshot` on the same session (do not start Playwright or a second
-browser MCP). In agent-default mode, screenshots temporarily allow fonts and
-images to load (and re-request the images the network layer blocked, so the
-capture shows real pixels); the action tree token count is unchanged.
-
-### Observability
-
-Every operation (CLI **and** MCP tool calls) appends a record to
-`~/.cache/flashbrowse/metrics.jsonl`:
-
-```json
-{"ts":1794660615,"op":"mcp:browser_open","target":"https://example.com","ms":512,"tokens":1215,"actions":24,"ok":true}
-```
-
-`flashbrowse stats` aggregates that trail:
-
-```text
-flashbrowse stats  (last 200 operations)
-  latency   p50 282 ms   p95 1453 ms   max 1962 ms   avg 351 ms
-  payload   p50 1215 tokens   total 1834631 tokens   avg 12.4 actions
-  errors    15 (0.60%)
-```
-
-Logs go to **stderr only** (stdout stays pure JSON-RPC, which MCP requires).
-`--log-format json` makes every log line a single JSON object, ready for a log
-shipper:
-
-```sh
-flashbrowse open https://example.com --log-format json
-```
-
-### Update channel
-
-`flashbrowse update` checks GitHub Releases for a newer tag. The channel is
-selected with `FLASHBROWSE_UPDATE_CHANNEL`:
-
-| value | picks |
+| Crate | Responsibility |
 |---|---|
-| `stable` (default) | the latest `vX.Y.Z` release |
-| `beta` | the latest `vX.Y.Z-beta*` / `-rc*` |
-| `nightly` | the latest `vX.Y.Z-nightly*` |
-| `off` | never check |
+| `flashbrowse-cdp` | Chrome launch, CDP protocol calls, event handling, and transport |
+| `flashbrowse-bidi` | Firefox launch, WebDriver BiDi protocol calls, event handling, and WebSocket transport |
+| `flashbrowse-core` | Browser session, actions, tree compression, policies, and observability |
+| `flashbrowse-mcp` | MCP framing, request recovery, and tool handlers |
+| `flashbrowse-cli` | CLI commands and persistent session files |
 
-The check is advisory: it prints what is available and how to install it. It
-never modifies the installation on its own.
+See the [architecture guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/architecture.md)
+for module responsibilities and change entry points.
 
-### `flashbrowse doctor`
+## Current feature scope
 
-Pre-flight diagnostics for agents and CI: Chromium presence and version,
-managed-Chrome install, cache-dir writability, free temp space, available
-memory, stored sessions, and orphaned browser processes. Exits `1` if a
-blocking check fails.
+- **Firefox through BiDi:** selectable with `--engine firefox` or
+  `FLASHBROWSE_ENGINE=firefox`; Chrome CDP remains the default. Firefox 161.0
+  is provisioned in CI for integration coverage. This is compatibility
+  coverage, including live same-origin and cross-origin in-process iframe
+  tree/action regressions, not a matched performance or live-site accuracy
+  benchmark. An out-of-process (cross-site) iframe is not covered: its content
+  is absent from the tree, so it has no action IDs.
+- **Set-of-marks screenshots:** `browser_screenshot` accepts `marks: true` and
+  returns a PNG with a numbered tag drawn on every action ID that intersects
+  the capture, plus a text list of those marks. The numbers are the same
+  `action_id` values `browser_act` accepts. Labels are composited after
+  capture, so the page, the accessibility tree, and later screenshots are
+  untouched.
+- **Combobox selection:** `select` drives a native `<select>` without opening
+  its popup, and a framework combobox (`role="combobox"`,
+  `aria-haspopup="listbox"`, or a wrapper around one) with real clicks,
+  including options inside open shadow roots and comboboxes that only render
+  options after typing. A text that matches no option is now an error instead
+  of a silent no-op.
+- **Known gaps:** a framework combobox cannot select an option inside a closed
+  shadow root, because the option search cannot see it. An out-of-process
+  (cross-site) iframe is not in the accessibility tree at all, so nothing inside
+  it has an action ID. A same-host cross-origin iframe is in-process and works.
+  Both limits are locked by
+  `crates/flashbrowse-core/tests/select_limitations.rs`.
+- **Release evidence:** v1.7.0 paired per-engine reliability soak reports are
+  retained in [docs/benchmarks.md](docs/benchmarks.md). They are not a matched
+  performance or live-site accuracy benchmark.
 
-```text
-flashbrowse doctor  (v1.0.2)
-  [PASS] chromium         /usr/bin/google-chrome-stable (Google Chrome 147.0.7727.116)
-  [PASS] managed-chrome   installed at /home/user/.cache/flashbrowse/chrome
-  [PASS] cache-dir        /home/user/.cache/flashbrowse (writable=true)
-  [PASS] temp-space       6327 MB free in /tmp
-  [PASS] memory           15526 MB available
-  [PASS] sessions         0 stored (flashbrowse close --session-id <id> to stop)
-  [PASS] orphan-browsers  0 flashbrowse-managed browser(s) still running
-```
+## Roadmap
 
----
+Working plan for the tool itself, not a release promise. Only the next minor
+release is listed here; documentation is not on this list, it ships with the
+release that carries the change.
 
-## Benchmarks
+### Maintainer roadmap
 
-**Method:** every tool is measured **sequentially** - one tool at a time, one
-page open at a time - against the same Chrome 147 binary and the same local
-page (a 30-row table with 60 links). Nothing runs in parallel, so the numbers
-are not distorted by machine load. 30 iterations per tool, 0 failures, 0 leaked
-browser processes. Token estimate: 1 token = 4 characters.
+**1.8.0 (minor release, new capability)**
 
-### Agent loop (the real workload: one browser, N pages)
+- **Cross-site iframes become addressable.** Their content is missing from the
+  tree today, so nothing inside them has an action id. Ship the full Chrome
+  for Testing install as a managed option too, because the managed
+  `chrome-headless-shell` cannot put a cross-site frame in another process and
+  the feature would otherwise be reachable only in CI.
+- **Coordinate mouse input.** Canvas, WebGL, video players and custom-drawn
+  widgets have no accessibility node, so there is nothing to act on. A mouse
+  tool with click, double click, right click, move, down, up, drag and wheel
+  at viewport coordinates lets an agent act on what a marked screenshot shows.
+- **Stable targeting.** Accept a CSS selector or a role and name as a target
+  alongside action ids, generate a locator for an element, and search the
+  current tree for text or a pattern so locating an element does not need the
+  whole tree. Ambiguous matches must be an error, never a silent first pick.
+- **Opt-in geometry and depth in the snapshot.** Per-node bounding boxes and a
+  depth limit, both off by default so tree size and latency stay as they are.
+- **Cookie and web storage operations.** List, read, set, delete and clear
+  cookies, `localStorage` and `sessionStorage`, next to the existing
+  whole-state import and export.
+- **Verification tools.** Read-only checks for element visible by role and
+  name, text visible, and value, so an agent can confirm an outcome without
+  re-reading a tree.
+- **Media, offline and touch emulation.** Color scheme, reduced motion and
+  forced colors, an offline network state, and touch emulation with a tap
+  action for mobile sites.
 
-| | min | median | p95 | max | agent payload |
-|---|---|---|---|---|---|
-| **flashbrowse** | **490 ms** | **524 ms** | **568 ms** | 1579 ms | **1215 tokens** |
-| Puppeteer | 538 ms | 564 ms | 666 ms | 731 ms | 21817 tokens |
-| Playwright | 541 ms | 579 ms | 786 ms | 843 ms | 8589 tokens |
+Not planned for 1.8.0: video recording, tracing and action recording,
+arbitrary server-side code execution, and a device descriptor registry.
 
-**flashbrowse is 1.08x faster than Puppeteer, 1.10x faster than Playwright,
-and uses 18.0x / 7.1x fewer tokens.** (The single 1579 ms outlier is the very
-first open of a session, which spawns Chromium.)
+### Contributor roadmap
 
-> The payload grew from an earlier 813 tokens to 1215 because the compressor
-> stopped **dropping table cells**. The old number was smaller because the
-> table content was missing, not because it was compressed better.
+- Add small HTML fixtures and focused regression coverage for dialogs, popups,
+  file transfer, storage isolation, shadow roots, and form interactions.
+- Extend fault injection beyond the Ubuntu select tab to macOS and Windows,
+  and to the transport itself: a read that never answers, a browser that dies
+  mid-session, a server that truncates a response.
+- Add an expected accessibility tree snapshot corpus, so a contributor can
+  assert tree fidelity without capturing a baseline first.
+- Add Firefox-specific fixtures for the BiDi quirks that Chrome hides, such as
+  shadow root visibility and native dialogs.
+- Improve user documentation, runnable examples, and MCP setup recipes. Check
+  commands and schemas against the current CLI and MCP tool definitions.
+- Improve cross-platform CI reliability and test-server portability.
+- Improve benchmark and soak report readability without changing settle
+  conditions or tree-compression behavior.
 
-### Cold open (a fresh browser per page)
+Shared browser recovery, the settle loop, compressor semantics, the CDP
+transport, and the release performance gates are architecture-sensitive.
+Please open an issue before making broad changes in those areas. See
+[contribution requirements](https://github.com/nhrbuilds/flashbrowse/blob/main/CONTRIBUTING.md)
+for test and report expectations.
 
-| | min | median | p95 | tokens |
-|---|---|---|---|---|
-| flashbrowse | 1066 ms | 2066 ms | 2490 ms | 1215 |
-| Puppeteer | 827 ms | 896 ms | 1008 ms | 21555 |
-| Playwright | 884 ms | 1059 ms | 1291 ms | 8589 |
+## Benchmark summary
 
-Cold open is a browser-startup benchmark more than a page benchmark: everyone
-pays the Chrome spawn, and flashbrowse additionally waits for the page to be
-*complete* (see below). The agent loop is where flashbrowse is designed to win.
+The repository records historical sequential comparisons, earlier development
+soaks, and corrected-source reliability evidence. The runs use different
+conditions and are not a matched comparison between every pair of releases. Do
+not interpret them as proof that every workload improved.
 
-### Real sites (tokens, observed)
+| Measurement | Recorded result |
+|---|---:|
+| Earlier warm agent loop, flashbrowse p50 | 524 ms |
+| v1.4.0 cold open p95 change | 1,285.7 ms to 908.0 ms, -29.4% |
+| v1.4.0 warm open p95 change | 522.8 ms to 435.2 ms, -16.8% |
+| v1.4.0 warm action p95 change | 445.2 ms to 63.3 ms, -85.8% |
+| v1.5.0 development 45-minute soak | 7,522 calls, 0 errors, leak gate passed |
+| Withdrawn v1.6.0 build, 60-minute soak | 10,131 calls, 0 errors, drift 1.049x, leak gate passed |
+| Withdrawn v1.6.0 build, 10-minute soak | 1,753 calls, 0 errors, drift 0.975x, leak gate passed |
+| v1.6.0 earlier build, 5-minute smoke | 866 calls, 0 errors, drift 1.000x, leak gate passed |
+| v1.6.0 earlier build, 30-minute soak | 5,197 calls, 0 errors, drift 0.951x, leak gate passed |
+| Corrected v1.6.0 local 30-minute soak on Linux ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-corrected-30min.json)) | 5,249 calls, 0 errors, drift 0.971x, flashbrowse RSS 9,952 to 9,944 kB |
+| v1.6.0 warm open, 15 pages x 30 opens | p50 487 ms, 0 errors, no unstable pages |
+| v1.6.0 fidelity, fixture and `example.com` | 0 missing text, 93.2% / 90.4% tree reduction |
+| v1.7.0 Chrome 30-minute `v15` soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.7.0-chrome.json)) | 5,469 calls, 0 errors, drift 1.063x, leak gate passed |
+| v1.7.0 Firefox 30-minute `v15` soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.7.0-firefox.json)) | 8,049 calls, 0 errors, drift 1.061x, leak gate passed |
 
-| URL | flashbrowse | Puppeteer | Playwright | raw HTML |
-|---|---|---|---|---|
-| example.com | **272 t** | 1358 t | 814 t | 145 t |
-| news.ycombinator.com | **2143 t** | 47 930 t | 19 269 t | 8620 t |
-| github.com | **1719 t** | 40 137 t | 17 102 t | 131 319 t |
+Except for the two v1.7.0 rows above and the corrected-source run described
+below, these are historical observations associated with v1.6.0 builds. The
+soak reports named `final` are
+associated with the published build that was later withdrawn; the `pre-fontfix`
+reports describe earlier measurements. The soak JSON does not record source
+revisions or binary checksums, so filenames cannot prove the exact executable
+behind each result. None of those historical runs measures the corrected
+source. The run notes identify sequential soaks against a local fixture and
+`example.com` on Chrome 147, with `0` browser processes left at exit. The JSON
+reports do not include host or browser-version metadata. The 60-minute run did
+`10,131` calls at `2.813 calls/s`; first-tenth `p50` was `41 ms` and last-tenth
+`p50` was `43 ms`. It held steady-state flashbrowse RSS at `1.005x` of baseline
+(`+68 kB`) with a trend of `+108 kB/h` at `r2 0.047` over an `885 s` window,
+well inside the `22,644 kB` failure threshold. Reports:
+[withdrawn-build 60-minute soak](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-final-60min.json),
+[withdrawn-build 10-minute soak](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-final-10min.json),
+[earlier build 30-minute soak](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-pre-fontfix-30min.json),
+[earlier build 5-minute smoke](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-pre-fontfix-smoke.json),
+[warm open](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/settle-v1.6.0.json),
+and
+[fidelity](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/fidelity-v1.6.0.json).
+The warm-open run did 450 sequential opens over the 15 fixtures with 0 errors and
+a byte-identical tree hash on every page.
 
-> The Puppeteer and Playwright columns are much larger than in earlier
-> revisions of this table because they are measured with
-> `interestingOnly: false` - the full accessibility tree, which is what an
-> agent actually has to sift through. The flashbrowse column is the
-> compressed action tree, which is what flashbrowse returns.
+The corrected-source local 30-minute soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-corrected-30min.json))
+ran for 1,810 seconds and completed 200 iterations with 5,249 calls, 0 errors,
+p50 35 ms, p95 1,387 ms, max 5,337 ms, and drift 0.971x. The flashbrowse
+steady-state RSS check passed at 9,952 to 9,944 kB. This is Linux reliability
+evidence from a loaded desktop, not an idle-machine benchmark. The `v15` suite
+uses its internally hosted fixture and does not exercise the report's default
+URL list; the report `urls` field records those defaults, not the pages used.
+The report's `chrome_processes_end=1` value matched launcher shell arguments;
+an independent process scan and post-soak `flashbrowse doctor` both found zero
+browser processes. See the benchmark report for suite coverage and environment
+details.
 
-### Stress suite (`cargo test --workspace`)
+Corrected-source local verification on 2026-11-29 passed 256 workspace tests,
+with 0 failures and 1 intentionally ignored CDP documentation example. The
+strict run used managed Chrome on Linux and had no environment skip lines.
+Formatting and Clippy also passed. This local test result does not establish
+native macOS and Windows CI results; the corrected-source soak is recorded
+separately above.
 
-| Test | Result |
-|---|---|
-| 50k-node synthetic AXTree | **98.8%** reduction (34.4 MB -> 408 KB) |
-| 20x sequential `open` | avg **234 ms**, p95 283 ms |
-| 100x action storm | avg **286 ms**, p95 347 ms, zero stale IDs |
-| 5x parallel sessions | 1.94 s total |
-| MCP x50 tool calls | 11.5 s (~4.3/s serial) |
-| 5x repeat open (truncation guard) | byte-identical tree every run |
+The v1.6.1 fixes add 18 tests. For `select`: 5 core, 2 MCP end-to-end, 1 CLI
+end-to-end, 4 CDP argument-shape tests in
+`flashbrowse-cdp/src/protocol/runtime.rs`, and 1 wire-name spec lock in
+`flashbrowse-cdp/src/protocol/wire_names.rs` that asserts the
+`Runtime.callFunctionOn` `arguments` list holds `CallArgument` objects. For the
+duplicate-`nodeId` fix: 4 compressor tests, one of which is the guard that a
+duplicate between nodes that can render still falls back. For the flat/nested
+`dump` fix: 1 CLI test. The workspace suite stood at 274 tests at that point,
+with 0 failures and 0 dependency skips under `FLASHBROWSE_REQUIRE_TEST_DEPS=1`. The
+`select` tests assert the value the action reports, or read the option's value
+back from the page, because a successful exit code is not proof the option
+changed; every new test fails against the code it fixes.
 
-### Soak / load test
+The workspace suite stands at 396 passing tests, with 0 failures and 1
+intentionally ignored CDP documentation example, under
+`FLASHBROWSE_REQUIRE_TEST_DEPS=1` and `FLASHBROWSE_REQUIRE_FIREFOX=1` so no
+browser suite can silently skip. That total was re-measured on 2026-12-04
+against Chrome 147.0.7727.116 and Firefox 161.0, with no environment skip lines.
+The v1.7.0 work contributes: set-of-marks geometry and compositing (12 unit, 8
+Chrome integration, 1 Firefox, 1 MCP end-to-end), framework combobox `select`
+(12 Chrome integration, 2 Firefox), transport fault injection (4), page-level fault
+injection (3), isolated context cleanup and its verification branches (6), 5 MCP
+deadline and override tests, 1 `select_tab` context-ownership regression test, 1
+key-event test, and a sustained marks-and-select feature soak (1 Chrome, 1
+Firefox). Six further tests cover a browser-level contenteditable guard (1), a
+`bench` smoke test (1), cross-origin in-process iframe `select` and `click` (2),
+and the two locked limitations, closed shadow root and out-of-process frame
+(2). The remainder over the 274-test v1.6.0 baseline is the Firefox BiDi engine
+suites. Formatting and Clippy pass, and `cd eval && npm test` passes 31 of 31.
 
-`scripts/soak.mjs` drives a long-running MCP session the way an agent would
-(open -> act -> scroll -> markdown -> screenshot) and watches for the failure
-modes that only show up after hours: memory growth, latency drift, error
-creep, and leaked browsers.
+### Firefox BiDi measurements
 
-```sh
-cargo build --release
-node scripts/soak.mjs --minutes 120 \
-  --url http://localhost:8099/ --url https://example.com \
-  --interval 300 --out soak-report.json
-```
+The earlier numeric Chrome versus Firefox comparison has been withdrawn
+because its per-engine result artifacts and exact binary provenance were not
+retained. The paired v1.7.0 runs described in
+[docs/benchmarks.md](docs/benchmarks.md) do retain per-engine reports and
+binary provenance, but they are reliability evidence from a loaded desktop, so
+no performance, memory, or live-site accuracy comparison is claimed from them.
+The soak report's browser RSS and process count are argv-based, informational
+measurements; the orphan-process count does not fail the run.
 
-The run is **strictly sequential** (one tool call at a time) so it measures
-flashbrowse, not the machine. The report contains throughput, per-tool
-latency percentiles, first-tenth vs last-tenth drift, RSS of the flashbrowse
-process and of the browser, the orphan-browser count, and the error list.
-CI runs a 5-minute version of the same harness on every push.
+## Contributing
 
-Observed 90-minute mixed soak (`5,401 s`, 7 local + public URLs):
-- **Throughput:** 3,366 iterations, 13,152 tool calls (`2.435/s`), **0 errors** (`0.00%`)
-- **Latency & drift:** `p50 = 255 ms`, `p95 = 1,288 ms`, `drift_ratio = 0.985` (first-tenth `259 ms` -> last-tenth `255 ms`)
-- **Memory & cleanup:** `leak_gate.ok = true` (post-warmup `119,804 kB` -> `116,340 kB`, ratio `0.971`), **0** leaked Chrome processes at exit
-
-### What is blocked, and why
-
-Measured byte shares of a real page load (Chrome `Network.loadingFinished`):
-
-| resource | share | blocked? | why |
-|---|---|---|---|
-| JS | 9-55% | **no** | it hydrates the page we read - blocking it breaks everything |
-| images | 17-42% | **yes** | useless to an LLM agent, and the AX tree keeps the `alt` text either way |
-| fonts | 2-12% | **yes** | no rendering for us |
-| trackers | ~5% | **yes** | noise + latency |
-| CSS | **1-3%** (18% on HN) | **no** | see below |
-
-**`full-render` policy:** only trackers stay blocked; images and fonts load
-for faithful screenshots while the compressed AX tree stays the same size as
-agent-default.
-
-**Why CSS is not blocked:** `display:none` / `visibility:hidden` elements are
-excluded from the accessibility tree *because of CSS*. Measured on a local page:
-with CSS blocked, `SECRET HIDDEN CONTENT` (a `display:none` div) appears in the
-tree - content the user cannot see would be exposed to the agent, and the agent
-could click invisible elements. For 1-3% of bytes that is a bad trade.
-
-**Why images are blocked:** a blocked image still exposes its `alt` text as the
-accessible name (verified against Chromium 147), so the AX tree is unchanged -
-the page is just 20-40% lighter. `browser_screenshot` lifts the block for the
-capture so pixels are still real.
-
-### Why flashbrowse is faster (and still complete)
-
-Playwright/Puppeteer snapshot after `domcontentloaded` + 500 ms. That is fast
-because it can catch a half-rendered page - measured on Hacker News, a
-`domcontentloaded` snapshot yields **65 tokens instead of 1770**.
-
-flashbrowse waits for the tree to be *final*:
-
-1. cheap poll (one `Runtime.evaluate`) every 100 ms - `readyState`, DOM size,
-   `innerText` length;
-2. the DOM must be quiet (250 ms static / 600 ms moving / 800 ms for a small
-   tree that may not have hydrated);
-3. the browser must report `readyState == "complete"` (its own verdict that
-   every JS bundle has loaded) - or the network must be idle;
-4. the AX tree must not be obviously empty while the DOM has content
-   (Chromium fills the AX tree ~400 ms after the DOM is final);
-5. the AX content fingerprint must match the previous sample.
-
-The result is a tree that is complete **and** fast, and it does not depend on
-how fast the network is: the wait ends when the *browser* says the page is
-done. Repeated opens produce byte-identical trees (the truncation guard test
-asserts this), and a page that fails to render is reported as an error instead
-of an empty tree.
-
-### What is measured vs not measured
-
-Fidelity and pilot task checks live in [`EVAL.md`](EVAL.md) (dev-only harness
-under [`eval/`](eval/)):
-- **Fidelity oracle:** 100% visible text recall (0 missing strings) across
-  all 8 fixture pages, with 90.6%-98.7% byte reduction vs raw AXTree JSON.
-- **Pilot task eval (10 tasks):** 8/10 read-only oracle pass; 8/10 LLM pilot
-  pass with nested/full observation arms (`nvidia/nemotron-3.5-super-vl:free`)
-  vs 5/10 flat.
-
-There is no WebArena, Mind2Web or WebVoyager run in this repo yet, so broad
-external benchmark claims are not made.
-
-Known limits of the text tree:
-
-- **Nesting is dropped.** Lines are flat and in document order. Containment
-  ("this link is in the footer") is not encoded, only implied by order.
-- **No geometry.** No bounding boxes or coordinates. `browser_screenshot`
-  returns pixels on the same session, but no set-of-marks overlay, so a vision
-  model can look and still has to act through the text tree's IDs.
-- **Spatial and visual tasks are out of scope** for the text tree: canvas,
-  charts, color, drag distance, map clicks.
-- **Truncation.** Names longer than 120 characters and extras longer than 80
-  are elided with an ellipsis.
-- **Repeated identical text may appear once** because layout containers are
-  folded. The text survives; the count of duplicates does not.
-- **Images without alt text contribute nothing**, because they have no
-  accessible name.
-
-Task-level numbers (when they exist) live in [`EVAL.md`](EVAL.md). The
-dev-only harness is under [`eval/`](eval/).
-
-`dump --format raw` prints the uncompressed CDP AX tree, which is the ground
-truth the compressor is measured against.
-
-### Where the rivals still win
-
-- Cross-browser (Firefox/WebKit), trace viewer, visual regression tooling.
-- Pixel-perfect rendering, WebGL, PDF, extensions - flashbrowse is an agent
-  layer on top of Chrome, not a replacement for it.
-- A one-off snapshot where a partially rendered page is acceptable.
-
----
+Pull requests must include the requested test results, a 30-minute sequential
+soak for code changes, machine details, and a comparison with the latest
+release. Read [CONTRIBUTING.md](https://github.com/nhrbuilds/flashbrowse/blob/main/CONTRIBUTING.md)
+before opening a pull request.
 
 ## License
 
-Apache-2.0 - the same license as Playwright and Puppeteer. See `LICENSE`.
+Apache-2.0. See [LICENSE](https://github.com/nhrbuilds/flashbrowse/blob/main/LICENSE).

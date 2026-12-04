@@ -1,19 +1,43 @@
 //! MCP tool definitions and execution.
 
-use std::sync::Arc;
+mod actions;
+mod files;
+mod navigation;
+mod session;
 
+#[cfg(test)]
+pub(crate) use session::{
+    capture_restore_failure_message, capture_restore_timeout,
+    set_capture_restore_timeout_ms_for_tests,
+};
+
+#[cfg(test)]
+use files::{is_windows_reserved_stem, resolve_upload_files, storage_state_path};
+#[cfg(test)]
+use navigation::resolve_mcp_url;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::OnceLock;
+
+use crate::protocol::{McpError, ToolResult};
 use flashbrowse_core::actions::ScrollDirection;
 use flashbrowse_core::{
-    normalize_url, BrowserSession, ResourcePolicy, ScreenshotOptions, SessionConfig,
-    SCREENSHOT_PREPARE_MS_DEFAULT, SCREENSHOT_PREPARE_MS_MAX,
+    normalize_url, EmulationOptions, EngineSession, EngineSessionConfig, GeolocationOptions,
+    PdfExportOptions, ResourcePolicy, RouteRule, ScreenshotOptions, SessionConfig, ViewportOptions,
+    WaitCondition, SCREENSHOT_PREPARE_MS_DEFAULT, SCREENSHOT_PREPARE_MS_MAX,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::protocol::{McpError, ToolResult};
+/// Multi-context session manager sharing one Chromium process across isolated contexts.
+pub struct SessionManager {
+    active: String,
+    sessions: HashMap<String, EngineSession>,
+}
 
-/// The single browser session shared by all `tools/call` invocations.
-pub type SessionHandle = Arc<Mutex<Option<BrowserSession>>>;
+/// Shared session manager across all `tools/call` invocations.
+pub type SessionHandle = Arc<Mutex<SessionManager>>;
 
 /// Parameter schema for tools that need no arguments except an explicit
 /// `{}` object is still valid per MCP's `inputSchema` requirement.
@@ -21,7 +45,7 @@ fn empty_schema() -> Value {
     serde_json::json!({"type": "object", "properties": {}})
 }
 
-/// All four tool definitions exposed via `tools/list`.
+/// Tool definitions exposed via `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         serde_json::json!({
@@ -39,16 +63,19 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         serde_json::json!({
             "name": "browser_act",
-            "description": "Executes an interaction (click, fill, hover, press_key, scroll) against a numbered action element ID.",
+            "description": "Executes an interaction (click, double_click, right_click, drag_and_drop, fill, hover, press_key, scroll, select) against a numbered action element ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action_id": {"type": "integer", "description": "Element ID number from the action tree"},
-                    "action": {"type": "string", "enum": ["click", "fill", "hover", "press_key", "scroll", "select"], "description": "Interaction to perform"},
-                    "value": {"type": "string", "description": "Text payload for 'fill', key name for 'press_key', direction for 'scroll', or option label for 'select'"},
-                    "amount": {"type": "number", "description": "Pixel distance for 'scroll' (default 300)"}
+                    "action_id": {"type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Element ID number from the action tree (optional for press_key and viewport scroll)"},
+                    "target_action_id": {"type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Destination element ID for drag_and_drop"},
+                    "action": {"type": "string", "enum": ["click", "double_click", "right_click", "drag_and_drop", "fill", "hover", "press_key", "scroll", "select"], "description": "Interaction to perform"},
+                    "value": {"type": "string", "description": "Text payload for 'fill', key or chord (e.g. Control+K) for 'press_key', direction for 'scroll', or option label for 'select'"},
+                    "amount": {"type": "number", "description": "Pixel distance for 'scroll' (default 300)"},
+                    "dialog_action": {"type": "string", "enum": ["accept", "dismiss"], "description": "Optional disposition for a native JavaScript dialog opened by this action"},
+                    "prompt_text": {"type": "string", "description": "Text supplied only when dialog_action is accept and a prompt opens"}
                 },
-                "required": ["action_id", "action"]
+                "required": ["action"]
             }
         }),
         serde_json::json!({
@@ -69,17 +96,319 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         serde_json::json!({
             "name": "browser_screenshot",
-            "description": "Captures a viewport or full-page PNG of the current session (after browser_open/browser_act). Waits for images/network to settle. Use this tool instead of a separate browser MCP.",
+            "description": "Captures a viewport, full-page, or element-clipped PNG of the current session (after browser_open/browser_act). Waits for images/network to settle. Use this tool instead of a separate browser MCP.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "full_page": {"type": "boolean", "default": false},
+                    "action_id": {"type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Optional action_id to clip the PNG to that element's bounding box"},
                     "prepare_lazy_content": {"type": "boolean", "description": "Scroll the page to surface lazy-loaded images", "default": true},
-                    "timeout_ms": {"type": "integer", "description": "Max ms to wait before best-effort capture (500-60000)", "default": 8000}
+                    "timeout_ms": {"type": "integer", "minimum": 0, "description": "Readiness polling budget after resource and lazy-content preparation; clamped to 500-60000 ms. Preparation time is additional.", "default": 8000},
+                    "marks": {"type": "boolean", "default": false, "description": "Draw a numbered tag on every action ID visible in the capture, and return a text list of the marks. The numbers are the same action IDs browser_act accepts, so a vision model can act by number. Labels are composited after capture and never touch the page."}
                 }
             }
         }),
+        serde_json::json!({
+            "name": "browser_tabs",
+            "description": "Lists, selects, or closes pages in the current browser session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "select", "close"]},
+                    "target_id": {"type": "string", "description": "Page target ID returned by list"}
+                },
+                "required": ["action"]
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_storage_state",
+            "description": "Imports or exports browser cookies and per-origin localStorage to a named JSON file confined to the configured storage-state root.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["import", "export"]},
+                    "name": {"type": "string", "description": "Simple file name without a path or extension"}
+                },
+                "required": ["action", "name"]
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_upload",
+            "description": "Uploads one or more files to a file input. Paths are resolved inside the configured MCP file root.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action_id": {"type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Action ID of an input[type=file]"},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "File names or relative paths under the configured MCP file root"}
+                },
+                "required": ["action_id", "files"]
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_downloads",
+            "description": "Lists download progress or waits for one download to complete or fail. Downloads are saved under the configured MCP file root's downloads directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "wait"], "default": "list"},
+                    "guid": {"type": "string", "description": "Download identifier returned by the list action"},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "default": 10000, "description": "Maximum wait, capped at 20000 ms"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_fill_form",
+            "description": "Fills multiple form fields sequentially from the current action tree and returns the refreshed final tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fields": {
+                        "type": "array",
+                        "description": "Ordered list of {action_id, value} entries to fill",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action_id": {"type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Element ID from the current action tree"},
+                                "value": {"type": "string", "description": "Text value to enter"}
+                            },
+                            "required": ["action_id", "value"]
+                        }
+                    }
+                },
+                "required": ["fields"]
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_navigate",
+            "description": "Navigates session history back or forward, or reloads the current page, returning the refreshed semantic tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["back", "forward", "reload"]},
+                    "ignore_cache": {"type": "boolean", "default": false, "description": "Hard reload bypassing cache (only for action=reload)"}
+                },
+                "required": ["action"]
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_wait_for",
+            "description": "Waits for text, a CSS selector (including open shadow roots), a URL substring, or network idle, then returns the refreshed semantic tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Wait until this visible text appears"},
+                    "selector": {"type": "string", "description": "Wait until this CSS selector matches"},
+                    "url": {"type": "string", "description": "Wait until location.href contains this substring"},
+                    "network_idle_ms": {"type": "integer", "minimum": 0, "description": "Wait until network has been idle for this many ms"},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "default": 10000, "description": "Max wait duration in ms (100-30000)"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_console",
+            "description": "Lists or clears captured browser console messages and uncaught JavaScript exceptions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "clear"], "default": "list"},
+                    "level": {"type": "string", "description": "Optional filter: log, warning, error, info, debug, exception"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_network",
+            "description": "Lists captured network requests, reads a response body by request_id, clears logs, or sets extra HTTP headers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "body", "clear", "set_headers"], "default": "list"},
+                    "failed_only": {"type": "boolean", "default": false, "description": "Only return failed or >=400 responses (for action=list)"},
+                    "request_id": {"type": "string", "description": "Request ID from list (for action=body)"},
+                    "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Key-value map of extra HTTP headers (for action=set_headers)"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_route",
+            "description": "Adds, lists, or clears lazy Fetch request interception rules to mock responses or abort matching URLs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "list", "clear"], "default": "list"},
+                    "url_pattern": {"type": "string", "description": "Substring or wildcard (*) URL pattern (required for action=add)"},
+                    "status": {"type": "integer", "default": 200, "description": "HTTP status code for mocked response"},
+                    "content_type": {"type": "string", "default": "application/json", "description": "Content-Type header for mocked response"},
+                    "body": {"type": "string", "default": "", "description": "Response body text"},
+                    "abort": {"type": "boolean", "default": false, "description": "If true, abort matching requests instead of fulfilling"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_contexts",
+            "description": "Lists, creates, selects, or closes isolated incognito-like browser contexts sharing one Chrome process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "create", "select", "close"], "default": "list"},
+                    "name": {"type": "string", "description": "Context name (required for create, select, close; cannot close 'default')"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_emulate",
+            "description": "Configures viewport/mobile emulation, timezone, locale, geolocation, and browser permissions on the active session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "viewport": {
+                        "type": "object",
+                        "properties": {
+                            "width": {"type": "integer"},
+                            "height": {"type": "integer"},
+                            "device_scale_factor": {"type": "number", "default": 1.0},
+                            "mobile": {"type": "boolean", "default": false}
+                        },
+                        "required": ["width", "height"]
+                    },
+                    "timezone": {"type": "string", "description": "IANA timezone ID (e.g. Asia/Tokyo)"},
+                    "locale": {"type": "string", "description": "BCP-47 locale (e.g. ja-JP)"},
+                    "geolocation": {
+                        "type": "object",
+                        "properties": {
+                            "latitude": {"type": "number"},
+                            "longitude": {"type": "number"},
+                            "accuracy": {"type": "number", "default": 10.0}
+                        },
+                        "required": ["latitude", "longitude"]
+                    },
+                    "permissions": {
+                        "type": "object",
+                        "properties": {
+                            "origin": {"type": "string"},
+                            "grants": {"type": "array", "items": {"type": "string"}}
+                        },
+                        "required": ["grants"]
+                    },
+                    "reset": {"type": "boolean", "default": false, "description": "Clear device metrics, geolocation, and permission overrides"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "browser_pdf",
+            "description": "Exports the current page to a PDF file confined under the configured MCP file root's pdfs directory and returns {path, bytes}. Temporarily lifts font/image blocks, retries blocked resources, and performs a bounded best-effort readiness wait before printing. Preparation work can add time beyond timeout_ms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Simple file name without path or extension"},
+                    "landscape": {"type": "boolean", "default": false},
+                    "print_background": {"type": "boolean", "default": true},
+                    "scale": {"type": "number", "minimum": 0.1, "maximum": 2.0, "default": 1.0},
+                    "paper_width": {"type": "number", "exclusiveMinimum": 0, "description": "Fallback paper width in inches (default 8.5); an applicable CSS @page size takes precedence when prefer_css_page_size is true"},
+                    "paper_height": {"type": "number", "exclusiveMinimum": 0, "description": "Fallback paper height in inches (default 11); an applicable CSS @page size takes precedence when prefer_css_page_size is true"},
+                    "margin_top": {"type": "number", "minimum": 0, "description": "Top margin in inches (default ~0.39)"},
+                    "margin_right": {"type": "number", "minimum": 0, "description": "Right margin in inches (default ~0.39)"},
+                    "margin_bottom": {"type": "number", "minimum": 0, "description": "Bottom margin in inches (default ~0.39)"},
+                    "margin_left": {"type": "number", "minimum": 0, "description": "Left margin in inches (default ~0.39)"},
+                    "prefer_css_page_size": {"type": "boolean", "default": false, "description": "Prefer a size declared by the page's CSS @page rule; paper_width/paper_height are used when no CSS page size is declared"},
+                    "prepare_lazy_content": {"type": "boolean", "default": true, "description": "Scroll the page to surface lazy-loaded images before export"},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "description": "Readiness polling budget after resource and lazy-content preparation; clamped to 500-60000 ms. Preparation time is additional.", "default": 8000}
+                },
+                "required": ["name"]
+            }
+        }),
     ]
+}
+
+fn validate_tool_arguments(name: &str, arguments: &Value) -> Result<(), McpError> {
+    static DEFINITIONS: OnceLock<Vec<Value>> = OnceLock::new();
+    let definition = DEFINITIONS
+        .get_or_init(tool_definitions)
+        .iter()
+        .find(|definition| definition.get("name").and_then(Value::as_str) == Some(name));
+    if let Some(schema) = definition.and_then(|definition| definition.get("inputSchema")) {
+        validate_value(schema, arguments, "arguments")?;
+    }
+    Ok(())
+}
+
+fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), McpError> {
+    let kind = schema.get("type").and_then(Value::as_str).unwrap_or("");
+    let valid = match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        _ => true,
+    };
+    if !valid {
+        return Err(McpError::InvalidParams(format!("'{path}' must be {kind}")));
+    }
+    if let Some(number) = value.as_f64() {
+        if schema
+            .get("minimum")
+            .and_then(Value::as_f64)
+            .is_some_and(|min| number < min)
+            || schema
+                .get("maximum")
+                .and_then(Value::as_f64)
+                .is_some_and(|max| number > max)
+        {
+            return Err(McpError::InvalidParams(format!("'{path}' is out of range")));
+        }
+    }
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array) {
+        let policy_alias = path == "arguments.resource_policy"
+            && value
+                .as_str()
+                .is_some_and(|policy| policy.parse::<ResourcePolicy>().is_ok());
+        if !choices.contains(value) && !policy_alias {
+            return Err(McpError::InvalidParams(format!(
+                "'{path}' has an unsupported value"
+            )));
+        }
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(key) {
+                    return Err(McpError::InvalidParams(format!(
+                        "missing required '{path}.{key}'"
+                    )));
+                }
+            }
+        }
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (key, value) in object {
+                if let Some(property) = properties.get(key) {
+                    let required = schema
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(key)));
+                    if value.is_null() && !required {
+                        continue;
+                    }
+                    validate_value(property, value, &format!("{path}.{key}"))?;
+                } else if let Some(property) =
+                    schema.get("additionalProperties").filter(|v| v.is_object())
+                {
+                    validate_value(property, value, &format!("{path}.{key}"))?;
+                }
+            }
+        } else if let Some(property) = schema.get("additionalProperties").filter(|v| v.is_object())
+        {
+            for (key, value) in object {
+                validate_value(property, value, &format!("{path}.{key}"))?;
+            }
+        }
+    }
+    if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
+        for (index, value) in values.iter().enumerate() {
+            validate_value(items, value, &format!("{path}[{index}]"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Parse `text_only` from args (default `false`).
@@ -118,7 +447,7 @@ fn arg_u32(args: &Value, key: &str) -> Result<u32, McpError> {
 /// different one with no indication.
 fn arg_resource_policy(
     arguments: &Value,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
 ) -> Result<ResourcePolicy, McpError> {
     if let Some(s) = arguments.get("resource_policy").and_then(|v| v.as_str()) {
         return s.parse::<ResourcePolicy>().map_err(McpError::InvalidParams);
@@ -135,32 +464,39 @@ fn arg_resource_policy(
 
 async fn ensure_session<'a>(
     handle: &'a SessionHandle,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
     want_policy: ResourcePolicy,
-) -> Result<tokio::sync::MutexGuard<'a, Option<BrowserSession>>, McpError> {
+) -> Result<tokio::sync::MutexGuard<'a, SessionManager>, McpError> {
     let mut guard = handle.lock().await;
-    let needs_relaunch = match guard.as_ref() {
-        Some(s) => s.resource_policy() != want_policy,
-        None => true,
-    };
-    if needs_relaunch {
-        if let Some(old) = guard.take() {
-            old.shutdown().await;
-        }
-        let mut cfg = default_config.clone();
-        cfg.resource_policy = want_policy;
-        let fresh = BrowserSession::launch(cfg)
+    if guard
+        .as_ref()
+        .is_some_and(|session| !session.is_connected())
+    {
+        guard.shutdown_all().await;
+    }
+    if let Some(session) = guard.as_mut() {
+        session
+            .set_resource_policy(want_policy)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
-        *guard = Some(fresh);
+    } else if guard.active == "default" {
+        let mut cfg = default_config.clone();
+        cfg.resource_policy = want_policy;
+        let fresh = EngineSession::launch(cfg)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        guard.sessions.insert("default".to_string(), fresh);
+    } else {
+        return Err(McpError::Internal(format!(
+            "active browser context '{}' is not initialized",
+            guard.active
+        )));
     }
     Ok(guard)
 }
 
-fn require_session(guard: &mut Option<BrowserSession>) -> Result<&mut BrowserSession, McpError> {
-    guard.as_mut().ok_or_else(|| {
-        McpError::Internal("no browser session: call browser_open first".to_string())
-    })
+fn require_session(guard: &mut SessionManager) -> Result<&mut EngineSession, McpError> {
+    guard.session_mut_for(None)
 }
 
 /// Execute one `tools/call`. Returns a `ToolResult` (success or `isError`).
@@ -173,30 +509,102 @@ pub async fn call_tool(
     handle: &SessionHandle,
     default_config: &SessionConfig,
 ) -> Result<ToolResult, McpError> {
+    call_tool_engine(
+        name,
+        arguments,
+        handle,
+        &EngineSessionConfig::from(default_config.clone()),
+    )
+    .await
+}
+
+/// Execute one tool call with engine-specific launch and attachment settings.
+pub async fn call_tool_engine(
+    name: &str,
+    arguments: &Value,
+    handle: &SessionHandle,
+    default_config: &EngineSessionConfig,
+) -> Result<ToolResult, McpError> {
+    flashbrowse_core::async_runtime::run(call_tool_inner(name, arguments, handle, default_config))
+        .await
+        .map_err(|error| McpError::Internal(error.to_string()))?
+}
+
+async fn call_tool_inner(
+    name: &str,
+    arguments: &Value,
+    handle: &SessionHandle,
+    default_config: &EngineSessionConfig,
+) -> Result<ToolResult, McpError> {
+    validate_tool_arguments(name, arguments)?;
+    {
+        let mut sessions = handle.lock().await;
+        sessions
+            .wait_for_capture_restoration()
+            .await
+            .map_err(McpError::Internal)?;
+    }
     let started = std::time::Instant::now();
     let result = match name {
-        "browser_open" => call_open(arguments, handle, default_config).await,
-        "browser_act" => call_act(arguments, handle, default_config).await,
-        "browser_extract_markdown" => call_markdown(handle).await,
-        "browser_evaluate" => call_evaluate(arguments, handle).await,
-        "browser_screenshot" => call_screenshot(arguments, handle).await,
+        "browser_open" => navigation::call_open(arguments, handle, default_config).await,
+        "browser_act" => actions::call_act(arguments, handle, default_config).await,
+        "browser_extract_markdown" => actions::call_markdown(handle).await,
+        "browser_evaluate" => actions::call_evaluate(arguments, handle).await,
+        "browser_screenshot" => actions::call_screenshot(arguments, handle).await,
+        "browser_tabs" => navigation::call_tabs(arguments, handle, default_config).await,
+        "browser_storage_state" => {
+            files::call_storage_state(arguments, handle, default_config).await
+        }
+        "browser_upload" => files::call_upload(arguments, handle, default_config).await,
+        "browser_downloads" => files::call_downloads(arguments, handle).await,
+        "browser_fill_form" => actions::call_fill_form(arguments, handle).await,
+        "browser_navigate" => navigation::call_navigate(arguments, handle).await,
+        "browser_wait_for" => navigation::call_wait_for(arguments, handle).await,
+        "browser_console" => navigation::call_console(arguments, handle).await,
+        "browser_network" => navigation::call_network(arguments, handle).await,
+        "browser_route" => navigation::call_route(arguments, handle).await,
+        "browser_contexts" => navigation::call_contexts(arguments, handle, default_config).await,
+        "browser_emulate" => navigation::call_emulate(arguments, handle).await,
+        "browser_pdf" => files::call_pdf(arguments, handle, default_config).await,
+        // Test-only: a call that never answers, so the outer `tools/call`
+        // deadline can be exercised end to end without a browser.
+        #[cfg(test)]
+        "__hang__" => {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(ToolResult::text("unreachable".to_string()))
+        }
         other => Err(McpError::InvalidParams(format!("unknown tool '{other}'"))),
     };
-    record_tool_metric(name, arguments, &result, started);
+    // `open` is the only tool that owns a settle; read it back from the
+    // session (the handler has released the lock by now).
+    let settle = if name == "browser_open" {
+        let guard = handle.lock().await;
+        guard.as_ref().and_then(|s| s.last_settle().cloned())
+    } else {
+        None
+    };
+    record_tool_metric(name, arguments, &result, started, settle);
     result
 }
 
 /// Payload size (chars) and actionable-element count of a tool result.
-fn payload_of(result: &Result<ToolResult, McpError>) -> (usize, usize) {
+fn payload_of(name: &str, result: &Result<ToolResult, McpError>) -> (usize, usize) {
     let Ok(tr) = result else {
         return (0, 0);
     };
+    // A marked screenshot carries a text block whose lines are `[12] button:
+    // "..."`. Those look exactly like action-tree lines to `count_actions`, so
+    // counting them would record a mark listing as a tree.
+    let counts_actions = name != "browser_screenshot";
     let mut chars = 0usize;
     let mut actions = 0usize;
     for item in &tr.content {
         if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-            chars += text.len();
-            actions += flashbrowse_core::observability::count_actions(text);
+            chars = chars.saturating_add(text.len());
+            if counts_actions {
+                actions =
+                    actions.saturating_add(flashbrowse_core::observability::count_actions(text));
+            }
         }
     }
     (chars, actions)
@@ -208,6 +616,7 @@ fn record_tool_metric(
     arguments: &Value,
     result: &Result<ToolResult, McpError>,
     started: std::time::Instant,
+    settle: Option<flashbrowse_core::observability::SettleBreakdown>,
 ) {
     use flashbrowse_core::observability;
 
@@ -222,18 +631,19 @@ fn record_tool_metric(
                 .map(|a| format!("mcp:{a}"))
                 .unwrap_or_else(|| format!("mcp:{name}"))
         });
-    let (chars, actions) = payload_of(result);
+    let (chars, actions) = payload_of(name, result);
     let (ok, error) = match result {
         Ok(tr) => (tr.is_error != Some(true), None),
         Err(e) => (false, Some(e.to_string())),
     };
-    let r = observability::record_op(
+    let r = observability::record_op_with_settle(
         &format!("mcp:{name}"),
         &target,
         started,
         Some((chars, actions)),
         ok,
         error,
+        settle,
     );
     tracing::debug!(
         tool = name,
@@ -245,248 +655,6 @@ fn record_tool_metric(
     );
 }
 
-/// MCP URL allowlist (H4 fix): agent boundary must not read local files.
-/// Only `http(s)://`, `data:`, and `about:blank` are navigable via MCP.
-/// CLI commands keep full `file://` support (local-user trust boundary).
-///
-/// Expects an already-normalized URL: `resolve_mcp_url` adds the scheme for a
-/// bare host first, so the shorthand `example.com` is judged as the
-/// `https://example.com` it becomes rather than rejected for having no scheme.
-fn validate_mcp_url(url: &str) -> Result<(), McpError> {
-    let t = url.trim();
-    if t.is_empty() {
-        return Err(McpError::InvalidParams("url must not be empty".to_string()));
-    }
-    let lower = t.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("data:")
-        || lower == "about:blank"
-    {
-        // Reject file/chrome/view-source smuggling via whitespace/control.
-        if t.chars().any(|c| c.is_control()) {
-            return Err(McpError::InvalidParams(
-                "url contains control characters".to_string(),
-            ));
-        }
-        return Ok(());
-    }
-    Err(McpError::InvalidParams(format!(
-        "url scheme not allowed via MCP (allowed: http, https, data, about:blank): {t}"
-    )))
-}
-
-/// Resolve a caller's URL, then apply the MCP allowlist to the result.
-///
-/// Order matters: normalizing first means `example.com` is checked as
-/// `https://example.com`, while `file:///etc/passwd` keeps its scheme and is
-/// still rejected by the allowlist.
-fn resolve_mcp_url(raw: &str) -> Result<String, McpError> {
-    let url = normalize_url(raw).map_err(|e| McpError::InvalidParams(e.to_string()))?;
-    validate_mcp_url(&url)?;
-    Ok(url)
-}
-
-async fn call_open(
-    arguments: &Value,
-    handle: &SessionHandle,
-    default_config: &SessionConfig,
-) -> Result<ToolResult, McpError> {
-    let raw = arg_string(arguments, "url")?;
-    let url = resolve_mcp_url(&raw)?;
-    let policy = arg_resource_policy(arguments, default_config)?;
-    let mut guard = ensure_session(handle, default_config, policy).await?;
-    let session = require_session(&mut guard)?;
-    match session.open(&url).await {
-        Ok(tree) => Ok(ToolResult::text(tree)),
-        Err(e) => Ok(ToolResult::error(e.to_string())),
-    }
-}
-
-async fn call_act(
-    arguments: &Value,
-    handle: &SessionHandle,
-    default_config: &SessionConfig,
-) -> Result<ToolResult, McpError> {
-    let action_id = arg_u32(arguments, "action_id")?;
-    let action = arg_string(arguments, "action")?;
-    let value = arg_opt_string(arguments, "value").unwrap_or_default();
-
-    let mut guard = handle.lock().await;
-    // Reuse existing session; if none, this is an error (must open first).
-    if guard.is_none() {
-        // Try launching with defaults so a fresh agent can act after open-less flow?
-        // Spec ordering is open→act; surface a clear error instead of silent launch.
-        return Ok(ToolResult::error(
-            "no browser session: call browser_open first".to_string(),
-        ));
-    }
-    // Touch default_config so the launch path stays explicit for future use.
-    let _ = default_config;
-    let session = guard.as_mut().expect("session present");
-
-    let result = match action.as_str() {
-        "click" => session.click(action_id).await,
-        "fill" => {
-            // Allow explicit empty string (clear-field); reject missing key.
-            if arguments.get("value").is_none() {
-                return Ok(ToolResult::error(
-                    "fill requires 'value' (text payload, may be empty to clear)".to_string(),
-                ));
-            }
-            session.fill(action_id, &value).await
-        }
-        "hover" => session.hover(action_id).await,
-        "press_key" => {
-            if value.is_empty() {
-                return Ok(ToolResult::error(
-                    "press_key requires 'value' (key name, e.g. Enter, ArrowDown, a)".to_string(),
-                ));
-            }
-            session.press_key(&value).await
-        }
-        "select" => {
-            if arguments.get("value").is_none() {
-                return Ok(ToolResult::error(
-                    "select requires 'value' (option text or value)".to_string(),
-                ));
-            }
-            session.select(action_id, &value).await
-        }
-        "scroll" => {
-            let direction = if value.is_empty() {
-                ScrollDirection::Down
-            } else {
-                match ScrollDirection::parse(&value) {
-                    Some(d) => d,
-                    None => {
-                        return Ok(ToolResult::error(format!(
-                            "invalid scroll direction '{value}' (expected up|down|left|right)"
-                        )))
-                    }
-                }
-            };
-            let amount = arguments
-                .get("amount")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(300.0);
-            session.scroll(direction, amount).await
-        }
-        other => {
-            return Ok(ToolResult::error(format!(
-                "unknown action '{other}' (expected click|fill|hover|press_key|scroll|select)"
-            )))
-        }
-    };
-    match result {
-        Ok(tree) => Ok(ToolResult::text(tree)),
-        Err(e) => Ok(ToolResult::error(e.to_string())),
-    }
-}
-
-async fn call_evaluate(arguments: &Value, handle: &SessionHandle) -> Result<ToolResult, McpError> {
-    let expression = arg_string(arguments, "expression")?;
-    if expression.is_empty() {
-        return Err(McpError::InvalidParams(
-            "expression must not be empty".to_string(),
-        ));
-    }
-    let mut guard = handle.lock().await;
-    let session = require_session(&mut guard)?;
-    match session.evaluate(&expression).await {
-        Ok(value) => Ok(ToolResult::text(value.to_string())),
-        Err(e) => Ok(ToolResult::error(e.to_string())),
-    }
-}
-
-async fn call_markdown(handle: &SessionHandle) -> Result<ToolResult, McpError> {
-    let guard = handle.lock().await;
-    match guard.as_ref() {
-        None => Ok(ToolResult::error(
-            "no browser session: call browser_open first".to_string(),
-        )),
-        Some(s) => match s.extract_markdown().await {
-            Ok(md) => Ok(ToolResult::text(md)),
-            Err(e) => Ok(ToolResult::error(e.to_string())),
-        },
-    }
-}
-
-fn arg_u64(args: &Value, key: &str, default: u64) -> u64 {
-    args.get(key)
-        .and_then(|v| v.as_u64())
-        .unwrap_or(default)
-        .clamp(500, SCREENSHOT_PREPARE_MS_MAX)
-}
-
-async fn call_screenshot(
-    arguments: &Value,
-    handle: &SessionHandle,
-) -> Result<ToolResult, McpError> {
-    let opts = ScreenshotOptions {
-        full_page: arg_bool(arguments, "full_page"),
-        prepare_lazy_content: arguments
-            .get("prepare_lazy_content")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-        timeout_ms: arg_u64(arguments, "timeout_ms", SCREENSHOT_PREPARE_MS_DEFAULT),
-    };
-    let guard = handle.lock().await;
-    match guard.as_ref() {
-        None => Ok(ToolResult::error(
-            "no browser session: call browser_open first".to_string(),
-        )),
-        Some(s) => match s.screenshot(opts).await {
-            Ok(data) => Ok(ToolResult::image(data)),
-            Err(e) => Ok(ToolResult::error(e.to_string())),
-        },
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bare_host_is_resolved_then_allowed() {
-        assert_eq!(
-            resolve_mcp_url("example.com").unwrap(),
-            "https://example.com"
-        );
-        assert_eq!(
-            resolve_mcp_url("localhost:8099").unwrap(),
-            "http://localhost:8099"
-        );
-    }
-
-    #[test]
-    fn file_urls_are_still_rejected() {
-        // The allowlist runs on the normalized value, so an explicit file
-        // scheme survives normalization and is refused here.
-        assert!(resolve_mcp_url("file:///etc/passwd").is_err());
-    }
-
-    #[test]
-    fn paths_and_schemes_without_a_host_are_rejected() {
-        // A bare path never becomes a URL, so it cannot slip through as
-        // `https://` + path.
-        assert!(resolve_mcp_url("/etc/passwd").is_err());
-        assert!(resolve_mcp_url("../secret").is_err());
-        assert!(resolve_mcp_url("javascript:alert(1)").is_err());
-    }
-
-    #[test]
-    fn data_and_about_blank_still_work() {
-        assert_eq!(
-            resolve_mcp_url("data:text/html,<b>x</b>").unwrap(),
-            "data:text/html,<b>x</b>"
-        );
-        assert_eq!(resolve_mcp_url("about:blank").unwrap(), "about:blank");
-    }
-
-    #[test]
-    fn allowlist_still_rejects_other_schemes() {
-        // A scheme the allowlist does not know, with a host, is refused.
-        assert!(resolve_mcp_url("ftp://example.com").is_err());
-    }
-}
+#[path = "tools/tests.rs"]
+mod tests;
