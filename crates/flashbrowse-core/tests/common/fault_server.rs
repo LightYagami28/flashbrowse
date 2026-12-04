@@ -129,6 +129,13 @@ impl Drop for FaultServer {
 }
 
 fn handle(mut stream: std::net::TcpStream, mode: Mode, html: &str, stop: &AtomicBool) {
+    // The accepted socket has to be put back into blocking mode. On macOS
+    // and the other BSD systems accept() inherits O_NONBLOCK from the
+    // listening socket, while Linux hands back a blocking one (Rust issue
+    // #67027). A non-blocking read returns WouldBlock before the browser
+    // sent its request, and the request would be read as an empty one, so
+    // the server would never answer it.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut saw_request = false;
     if let Ok(cloned) = stream.try_clone() {

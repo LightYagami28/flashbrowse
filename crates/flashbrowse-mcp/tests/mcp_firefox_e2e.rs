@@ -37,17 +37,13 @@ fn start_page_server() -> (String, Arc<AtomicBool>) {
     std::thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let mut buf = [0u8; 2048];
-                    let _ = stream.read(&mut buf);
-                    let body = br#"<!doctype html><title>MCP FF</title><h1>MCP BiDi Test</h1>
-                    <button id="b" onclick="console.log('mcp-btn-clicked'); window.__cnt=(window.__cnt||0)+1; this.textContent='Done-' + window.__cnt">Run Action</button>"#;
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(body);
+                Ok((stream, _)) => {
+                    // One worker per connection, and the accepted socket is
+                    // put back into blocking mode: on macOS accept()
+                    // inherits O_NONBLOCK from the listening socket, so a
+                    // read there would return WouldBlock before the browser
+                    // sent its request.
+                    std::thread::spawn(move || serve_page(stream));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -57,6 +53,41 @@ fn start_page_server() -> (String, Arc<AtomicBool>) {
         }
     });
     (format!("http://127.0.0.1:{port}"), stop)
+}
+/// Answer one request with the fixture page.
+fn serve_page(mut stream: std::net::TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf = [0u8; 2048];
+    let mut req = String::new();
+    // Read until the header terminator: a request can arrive in more than
+    // one segment.
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if req.contains("\r\n\r\n") || req.contains("\n\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if req.is_empty() {
+        // A preconnected socket that never sent a request must not be
+        // answered: a response written into it can sit in the browser
+        // buffer and later be matched to an unrelated navigation.
+        return;
+    }
+    let body = br#"<!doctype html><title>MCP FF</title><h1>MCP BiDi Test</h1>
+    <button id="b" onclick="console.log('mcp-btn-clicked'); window.__cnt=(window.__cnt||0)+1; this.textContent='Done-' + window.__cnt">Run Action</button>"#;
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body);
 }
 
 async fn rpc(

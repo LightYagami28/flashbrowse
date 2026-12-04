@@ -62,24 +62,12 @@ fn start_test_server() -> (String, Arc<AtomicBool>) {
     std::thread::spawn(move || {
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let lower_req = req.to_ascii_lowercase();
-                    let (status, content_type, body, extra_headers) =
-                        route_response(path, &lower_req);
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.write_all(&body);
+                Ok((stream, _)) => {
+                    // One worker per connection. A browser preconnects and
+                    // sends nothing on some of those sockets, so the read
+                    // must not sit on the accept loop: it would hold up every
+                    // request that follows it.
+                    std::thread::spawn(move || serve_request(stream, port));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -90,6 +78,91 @@ fn start_test_server() -> (String, Arc<AtomicBool>) {
     });
 
     (format!("http://127.0.0.1:{port}"), stop)
+}
+
+/// Answer one request and record the path it served.
+///
+/// The accepted socket has to be put back into blocking mode. On macOS and
+/// the other BSD systems accept() inherits O_NONBLOCK from the listening
+/// socket, while Linux hands back a blocking one (Rust issue #67027). A
+/// non-blocking read returns WouldBlock before the browser has sent its
+/// request, and the request is then parsed as an empty one and answered
+/// with the fallback route. For a download URL that fallback is a 404, so
+/// Firefox never starts the download and no download event is emitted.
+fn serve_request(mut stream: std::net::TcpStream, port: u16) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut req = String::new();
+    let mut buf = [0u8; 4096];
+    // Read until the header terminator: a request can arrive in more than
+    // one segment.
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if req.contains("\r\n\r\n") || req.contains("\n\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if req.is_empty() {
+        // A preconnected socket that never sent a request must not be
+        // answered: a response written into it can sit in the browser
+        // buffer and later be matched to an unrelated navigation.
+        return;
+    }
+    let path = req
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    let lower_req = req.to_ascii_lowercase();
+    let (status, content_type, body, extra_headers) = route_response(&path, &lower_req);
+    record_served(port, &path);
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.write_all(&body);
+}
+
+/// Every path the test servers answered, per port.
+///
+/// A test that fails because a request never arrived can print this and see
+/// whether the server was asked for the right URL at all.
+static SERVED_PATHS: std::sync::Mutex<Vec<(u16, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn record_served(port: u16, path: &str) {
+    if let Ok(mut served) = SERVED_PATHS.lock() {
+        served.push((port, path.to_string()));
+    }
+}
+
+/// Paths the server on this port answered, in order.
+fn served_paths(port: u16) -> Vec<String> {
+    SERVED_PATHS
+        .lock()
+        .map(|served| {
+            served
+                .iter()
+                .filter(|(served_port, _)| *served_port == port)
+                .map(|(_, path)| path.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The port of a test server base URL.
+fn server_port(base: &str) -> u16 {
+    base.rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(0)
 }
 
 fn route_response(
@@ -798,7 +871,8 @@ async fn firefox_download_events_stay_in_their_user_context() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "isolated context did not observe its download: {downloads:?}"
+            "isolated context did not observe its download: {downloads:?}; the server served {served:?}",
+            served = served_paths(server_port(&base))
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
