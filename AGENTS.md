@@ -4,9 +4,9 @@
 - **Project name:** Always write `flashbrowse` in lowercase, including at the start of a sentence and in commit messages, tag annotations, and release notes. Preserve the exact spelling of existing identifiers such as `FLASHBROWSE_*` environment variables.
 - **Decision lock:** session-file hybrid, `--chrome-path`/`CHROME_PATH` support, `ResourcePolicy` (`agent-default` | `text-only` | `full-render`, legacy `--text-only`), scheme-less URL resolution (`url_norm`, https assumed, local hosts get http), MCP latest (2025-06-18).
 - **Screenshots:** same MCP session (`browser_screenshot`); blocking lift must not change AX tree output. Screenshot prepare uses network idle + image readiness (timeout capped), not a fixed 400 ms sleep. Lifting the blocklist is not enough on its own: Chrome never retries a blocked request, so blocked images must be re-requested for the capture.
-- **Firefox:** `flashbrowse-bidi` crate = discovery/launch groundwork only; production sessions remain Chrome until BiDi AX tree lands.
+- **Firefox:** `flashbrowse-bidi` implements native WebDriver BiDi sessions (headless Firefox launched directly on `about:blank`, `unhandledPromptBehavior.default="ignore"`, and `session.end` on detach/attach cleanup) and `BiDiDriver` in `flashbrowse-core`; selectable via `--engine firefox`, `FLASHBROWSE_ENGINE=firefox`, `--firefox-path`/`FIREFOX_PATH`, and `--bidi-url`. Chrome CDP remains the default.
 - **Phase gates:** `cargo clippy --workspace --all-targets -- -D warnings` must be clean before advancing phases.
-- **Tracer test:** `cargo test --workspace` (needs system Chrome for `cdp_connection`; skips gracefully when absent).
+- **Tracer test:** `cargo test --workspace`. Needs system Chrome for `cdp_connection` and Firefox for the BiDi suites (`flashbrowse-bidi/tests/bidi_connection.rs`, `flashbrowse-core/tests/firefox_bidi.rs`, `flashbrowse-mcp/tests/breaking_firefox_bidi.rs`, `flashbrowse-mcp/tests/mcp_firefox_e2e.rs`, `flashbrowse-cli/tests/persistent_session.rs`). Each skips gracefully when its browser is absent; `FLASHBROWSE_REQUIRE_TEST_DEPS=1` and `FLASHBROWSE_REQUIRE_FIREFOX=1` turn those skips into failures, which is what CI sets.
 - **Non-goal (MVP):** no daemon socket - `close` + session files only.
 
 ## Accuracy rules (do not break these)
@@ -31,7 +31,7 @@
 
 ## Architecture & invariants
 
-- **Workspace crates:** `flashbrowse-cdp` (raw WS CDP, flatten-mode mux, 15s `CALL_TIMEOUT`, 32 MiB `MAX_FRAME_BYTES`), `flashbrowse-bidi` (Firefox discovery only), `flashbrowse-core` (`BrowserSession`, `BrowserDriver`/`CdpDriver` seam, `tree::{compress, render}`, `interceptor`, `stealth`, `observability`, `paths`, `url_norm`), `flashbrowse-mcp` (serial `SessionHandle`, 1 MiB line cap, 120s outer `tools/call` timeout), `flashbrowse-cli` (CLI + `~/.cache/flashbrowse/sessions/<id>.json`).
+- **Workspace crates:** `flashbrowse-cdp` (raw WS CDP, flatten-mode mux, 15s `CALL_TIMEOUT`, 32 MiB `MAX_FRAME_BYTES`), `flashbrowse-bidi` (Firefox launcher + WebDriver BiDi client/protocol, 15s `CALL_TIMEOUT`, 32 MiB `MAX_FRAME_BYTES`; the one documented exception is `browsingContext.navigate`, which waits for the `load` event and uses the named 30s `NAVIGATE_TIMEOUT`), `flashbrowse-core` (`EngineSession`/`EngineSessionConfig`, Chrome `BrowserSession` compatibility alias, `BrowserDriver`/`CdpDriver`/`BiDiDriver` seam, `tree::{compress, render}`, `interceptor`, `stealth`, `observability`, `paths`, `url_norm`), `flashbrowse-mcp` (serial `SessionHandle`, 1 MiB line cap, 120s outer `tools/call` timeout), `flashbrowse-cli` (CLI + `~/.cache/flashbrowse/sessions/<id>.json`).
 - **Never block CSS:** `interceptor.rs` blocks trackers, fonts, and images (and AV in `text-only`), never JS or CSS. Blocking CSS leaks `display:none` / `visibility:hidden` elements into the AX tree.
 - **Re-apply per-session CDP state on attach:** `Page.addScriptToEvaluateOnNewDocument` (`STEALTH_SCRIPT`) and `Network.setBlockedURLs` are scoped to CDP `sessionId`; `BrowserSession::attach` must re-apply both on every attach.
 - **Ephemeral `ActionMap`:** Every `open` and `act` rebuilds `action_map`. Failed navigations (`chrome-error://` or empty semantic output) must call `invalidate_tree()` so stale IDs fail immediately with `ActionNotFound`.
@@ -54,5 +54,6 @@
 - `cargo fmt --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`
-- `node scripts/soak.mjs --minutes 5 --url <url>` (smoke version of the
-  soak; the full 1-2 h run is done before a release)
+- `node scripts/soak.mjs --minutes 5 --url <url>` (CI smoke); before a release,
+  run a 30-minute sequential soak for Chrome and Firefox with the final binary
+  and retain separate reports.

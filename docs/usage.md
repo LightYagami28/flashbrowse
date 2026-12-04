@@ -11,6 +11,7 @@ provided by its MCP server. For repository structure, see
 flashbrowse setup                    # download managed Chrome-for-Testing (~100-126 MB by platform)
 flashbrowse open <url>               # compressed action tree (ephemeral browser)
 flashbrowse open <url> --session-id s1   # ...and keep the browser alive
+flashbrowse open <url> --engine firefox  # use an installed Firefox via WebDriver BiDi
 flashbrowse act <id> --session-id s1 --action click --value ...
 flashbrowse dump <url> --format markdown|axtree|raw|fidelity
 flashbrowse bench <url>              # latency + token self-measurement
@@ -25,10 +26,45 @@ flashbrowse update                   # download and install the latest release
 flashbrowse update --check           # check only, do not install
 ```
 
-Global flags: `--chrome-path <p>`, `--text-only`, `--full-render`,
+Global flags: `--engine chrome|firefox`, `--chrome-path <p>`,
+`--firefox-path <p>`, `--text-only`, `--full-render`,
 `--resource-policy agent-default|text-only|full-render`,
 `--stealth-profile host-native|windows`, `--verbose`,
 `--log-format text|json`.
+
+`open` launches a fresh browser on every call, so `--session-id` only keeps that
+browser alive for later `act` calls; it does not make a second `open` reuse it.
+Calling `open --session-id s1` twice is refused while the first browser is
+still running, because launching again would overwrite the session record and
+orphan the first browser. Stop it with `flashbrowse close --session-id s1`, or
+use a different id. `act` has no navigate action, so to visit several URLs
+without paying browser startup each time, run one `flashbrowse mcp` server and
+call `browser_open` repeatedly: the MCP server reuses a connected session.
+`browser_navigate` only does `back`, `forward`, and `reload`; it does not go to
+a new URL.
+
+Set `FLASHBROWSE_ENGINE=firefox` to select Firefox for MCP or other CLI
+commands. `flashbrowse setup` installs managed Chrome only; install Firefox
+separately or set `--firefox-path`/`FIREFOX_PATH` to its executable. A remote
+Firefox WebDriver BiDi endpoint can be selected with `--bidi-url` when using
+`--engine firefox`. Chrome CDP remains the default. CI pins Firefox 161.0 for
+integration coverage; this does not represent a cross-engine performance
+comparison.
+
+On Firefox, restricted-policy screenshot preparation cannot re-request media
+blocked inside child frames. If a screenshot needs those resources, use
+`--resource-policy full-render` for that session so the media is not blocked.
+
+On Firefox, closed shadow roots are captured through a preload hook that wraps
+`Element.prototype.attachShadow`, so a document that had already loaded before
+the hook was installed keeps its closed roots invisible until its next
+navigation. That affects attaching to an older persistent session and adopting
+an already-open popup; `open` and every later navigation are unaffected.
+
+Typing a binary path for the engine you did not select is rejected instead of
+silently ignored: `--chrome-path` requires `--engine chrome` and
+`--firefox-path` requires `--engine firefox`. `flashbrowse doctor` is exempt
+because it probes both browsers, so it accepts a path for each one.
 
 Chrome discovery checks an explicit `--chrome-path`, then `CHROME_PATH` and
 `CHROME_BINARY`, followed by system and managed installations. Set either
@@ -56,7 +92,10 @@ localStorage using named JSON files under `--storage-state-root` (default
 `~/.cache/flashbrowse/storage-state`). MCP `browser_upload` accepts paths only
 within `--file-root` (default `~/.cache/flashbrowse/files`). Downloads are
 saved under that root's `downloads` directory. `browser_downloads` reports
-download progress and can wait for completion or cancellation. Native
+download progress and can wait for completion or cancellation. With
+`--engine firefox` the byte counters are always `0`: WebDriver BiDi exposes
+`browsingContext.downloadWillBegin` and `downloadEnd` but no progress events,
+so only the state and filename are reported. Native
 JavaScript alerts are accepted by default; confirms and prompts are dismissed.
 Pass `dialog_action` to `browser_act` to override the next dialog, and include
 `prompt_text` only when accepting a prompt.
@@ -142,10 +181,91 @@ and font readiness, then proceeds best-effort if the deadline expires. Under
 `full-render`, tracker URLs remain blocked and font/image blocks are not
 lifted; lazy-content preparation can still run before the readiness wait.
 
+**Set-of-marks (`marks: true`):** the capture comes back with a numbered tag
+drawn on every action ID that intersects it, plus a text block listing those
+marks as `[id] role: "name"`. The numbers are the `action_id` values
+`browser_act` accepts, so a vision model can look at the picture and act by
+number. Labels are composited onto the PNG **after** capture: nothing is
+injected into the page, so the accessibility tree, the layout, and any later
+screenshot are unaffected, and a cancelled capture cannot leave a label behind.
+Marks are reported in document CSS pixels and mapped through the capture's own
+origin and scale, so they are correct for a viewport capture, a full-page
+capture, an element clip, and a device pixel ratio other than 1. An element
+outside the captured region is not marked at all. Combining `marks` with
+`action_id` clips first and then marks only what the clip contains.
+
+A mark is listed only when its number was actually drawn. The tag shrinks to
+fit a small element clip rather than being dropped, and a picture too small for
+even the smallest tag is left unmarked instead of being listed as marked. The
+listing is bounded at 200 marks and 120 characters per name, and a page with
+more than 500 actionable elements reports how many IDs were not marked. A
+capture larger than 64 megapixels is refused with an error naming the size,
+because decoding it would allocate hundreds of megabytes; capture a viewport or
+an element clip instead.
+
+## Comboboxes and `select`
+
+`browser_act {action: "select", action_id, value}` handles both kinds of
+control:
+
+- **Native `<select>`:** the option is matched and the value set in JavaScript,
+  so the native dropdown popup never opens. `input` is dispatched before
+  `change`, and both are `composed`, so a listener outside a shadow root
+  still sees them.
+- **Framework combobox** (`role="combobox"`, `aria-haspopup="listbox"`, or a
+  wrapper around one): the control is opened with a real click, the option list
+  is read from the popup this combobox owns, and the matching option gets a
+  real click. A combobox that only renders options after typing (React Select,
+  MUI Autocomplete) is typed into first, without clicking again, because a
+  second click on a toggle-style combobox closes the popup.
+
+The option list is scoped to the element named by `aria-controls` / `aria-owns`,
+else to a visible listbox or menu, else to `role="option"` anywhere. A
+navigation menu or an unrelated `data-value` element elsewhere on the page is
+therefore never mistaken for the popup. When several options match, the one
+nearest the combobox wins. A combobox inside a same-process iframe works: the
+option rectangle is converted to the top frame's viewport before the click.
+
+Matching follows the reference implementations: zero-width characters are
+stripped, whitespace is trimmed and collapsed, the option label is compared
+case-sensitively, and the option `value` is an exact fallback. Disabled options
+are never selected, including an option inside a disabled `optgroup` or an
+`aria-disabled` ancestor.
+
+A text that matches no option, or a target that is neither a `<select>` nor a
+combobox, is an **error** and the selection is left unchanged. The no-match
+error lists the options that were available before any typing narrowed the
+list. A click that did not take effect is an error too: the popup closing or
+the value changing is what counts as success, so a missed click can no longer
+be reported as a successful selection. Every failure sends Escape to dismiss
+the popup and rebuilds the action map, so the IDs the caller holds still
+describe the page. Dismissal depends on the page handling Escape, which every
+real framework combobox does; a hand-rolled one that ignores Escape keeps its
+popup open, and the rebuilt tree then describes the page with the popup open.
+This is a behavior change from v1.6.1, where a miss was only written to the
+stderr log and the call still returned a tree.
+
+Two cases do not work, and both are locked by
+`crates/flashbrowse-core/tests/select_limitations.rs` so the behaviour cannot
+change silently:
+
+- Options inside a **closed** shadow root: the option search cannot see them,
+  so `select` fails with `no option matching ...`. Options inside an **open**
+  shadow root do work.
+- An **out-of-process (cross-site)** iframe: its content never enters the
+  accessibility tree, so nothing inside it has an action ID and no action can
+  target it. `Page.getFrameTree` on the main session does not list such a frame.
+
+A same-host cross-origin iframe is in-process and does work, for `select` and
+for a plain click; `crates/flashbrowse-core/tests/select_cross_origin.rs`
+covers both. The offset rule behind it is measured, not assumed:
+`DOM.getBoxModel` on the main session reports main-frame relative quads for an
+in-process frame, while an in-page `getBoundingClientRect` is always
+frame-local, so only the latter takes the owner frame offset.
+
 `browser_pdf` prints with **print media**, so `@media print` rules apply. Its
 output is confined under `--file-root/pdfs/<name>.pdf`. Paper size and margins
 are in inches and default to US Letter (8.5 x 11) with 1 cm margins:
-
 ```jsonc
 {
   "name": "receipt",

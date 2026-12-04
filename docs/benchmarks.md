@@ -143,16 +143,16 @@ baseline.
 
 The strict workspace test run on 2026-11-29 passed with `256` tests, `0`
 failures, and `1` intentionally ignored CDP documentation example. The v1.6.1
-v1.6.1 fixes add `18` tests, for `274` total: the `select` tests assert the
-option's value instead of trusting a success code, the compressor tests lock
-that a duplicate `nodeId` on layout noise no longer drops every action ID, and
-a CLI test locks that `dump --format axtree` is flat and `axtree-nested` is
-indented. The bug shipped because
-`select` had no test at all: its two defects made the action fail with `-32602
-Invalid parameters` on every page, which any test would have caught. It used
-managed Chrome on Linux, with no environment skip lines. Formatting and Clippy
-also passed on the corrected source. Native macOS and Windows CI were not run;
-this local result does not establish those platform results.
+fixes add `18` tests, for `274` total: the `select` tests assert the option's
+value instead of trusting a success code, the compressor tests lock that a
+duplicate `nodeId` on layout noise no longer drops every action ID, and a CLI
+test locks that `dump --format axtree` is flat and `axtree-nested` is indented.
+The bug shipped because `select` had no test at all: its two defects made the
+action fail with `-32602 Invalid parameters` on every page, which any test would
+have caught. It used managed Chrome on Linux, with no environment skip lines.
+Formatting and Clippy also passed on the corrected source. Native macOS and
+Windows CI were not run; this local result does not establish those platform
+results.
 
 The corrected-source Linux reliability soak ([report](../eval/results/soak-v1.6.0-corrected-30min.json)) ran for `1,810 s` and completed `200` iterations with `5,249` calls, **0 errors**, `p50 = 35 ms`, `p95 = 1,387 ms`, `max = 5,337 ms`, and `drift_ratio = 0.971`. The flashbrowse steady-state RSS check passed at `9,952` to `9,944 kB`. The run took place on a loaded desktop, so its latency is not an idle-machine benchmark. Run notes identify Manjaro `7.3.4-3-MANJARO`, an i7-7700K with 8 CPUs and 31 GiB RAM, and Chrome for Testing `158.0.8127.36`; load varied and was often high. The executable SHA-256 was `fdef5c986c9ed4722eecd86b84b85d5cd2166f253dc4fb7f1a2222be711443f2`.
 
@@ -224,21 +224,151 @@ under [`eval/`](../eval/)):
   A 17-URL development sweep (14 fixtures and 3 public pages) reported 0 failed
   pages and 0 missing strings, with 90.1% to 98.5% byte reduction versus raw
   AXTree JSON ([report](../eval/results/fidelity-v1.5.0-panic-hardening.json)).
-- **Pilot task eval (10 tasks):** 8/10 read-only oracle pass; 8/10 LLM pilot
-  pass with nested/full observation arms (`nvidia/nemotron-3.5-super-vl:free`)
-  vs 5/10 flat.
+- **Pilot task eval:** the recorded `v1.6.1` Arm A and Arm E results are in
+  [`EVAL.md`](../EVAL.md). Historical CLI dump-arm task scores have been
+  withdrawn because their action IDs came from a separate browser session.
 
 There is no WebArena, Mind2Web or WebVoyager run in this repo yet, so broad
 external benchmark claims are not made.
+
+### Firefox BiDi evidence
+
+Firefox is selected with `--engine firefox` or `FLASHBROWSE_ENGINE=firefox`.
+CI provisions Firefox 161.0 for integration tests, which checks compatibility
+for the tested flows. It is not a performance or live-site accuracy benchmark.
+Earlier numeric Chrome versus Firefox comparisons were withdrawn because their
+per-engine reports and exact binary provenance were not retained. The paired
+v1.7.0 runs below do retain both, so their per-tool latency is reported here.
+It is still not a matched performance comparison: the two runs completed
+different iteration counts against the same `v15` fixture suite.
+
+#### v1.7.0 release reliability soaks
+
+These two reports were regenerated after the cross-origin iframe `select` fix,
+because the earlier pair recorded a superseded binary. The re-run happened on
+2026-12-03 and 2026-12-04 (`startedAt` 2026-12-03T23:56:53Z for Chrome and
+2026-12-04T00:26:56Z for Firefox): the 30-minute `v15` fixture soak ran
+sequentially for each engine with the same final `flashbrowse 1.7.0` binary
+(`c484fa3f58faa84793484c5ef6020bd5d4bb61330c119a0ae033cf5016ae3bf5`). The two
+runs did not overlap (Firefox started seconds after the Chrome run ended), and
+nothing else was started while either was running. These are reliability checks,
+not a matched performance benchmark. The `v15` suite hosted its own local
+fixture server and exercised the tool surface; the JSON `urls` field retains an
+unused default `https://example.com` value and does not mean that page was
+visited.
+
+What the retained reports prove: binary path, version and SHA-256, suite name,
+browser version, host, load averages at start and end, start time, duration,
+call and error counts, latency percentiles and drift, RSS, and the
+managed-process count at exit. Every value in the table below comes from the
+JSON, including the browser and host columns. The recorded SHA-256 is the
+binary built from this working tree. That tree is staged and not yet committed,
+so the reports are not reproducible from a commit until it is.
+
+What they do not prove: they are reliability evidence from a working desktop,
+not an idle-machine benchmark. The recorded load averages were 1.64 / 7.55 /
+9.88 at Chrome start, falling to 1.28 / 1.68 / 2.57 at its end, and 1.28 / 1.68
+/ 2.57 at Firefox start, rising to 4.80 / 4.29 / 4.55 at its end. The Chrome run
+was therefore much quieter than the superseded pair, and its latency figures are
+the better ones to read. The load climbed during the Firefox run; the cause was
+not traced during this run. Both runs finished on an 8-CPU host and recorded 0
+errors. They also do not establish live-site accuracy, cross-platform behavior,
+or a matched performance comparison between the two engines.
+
+Both reports record `managed_browser_processes_end: 0`, and an independent
+process scan after each run found no remaining flashbrowse-managed browser.
+
+| Engine | Browser | Duration | Calls | Errors | Latency drift gate | flashbrowse memory gate | Managed processes at exit | Report |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Chrome | Google Chrome 147.0.7727.116 | 1,801 s | 5,299 | 0 | 0.941x | 1.017x, pass (+184 kB) | 0 | [`soak-v1.7.0-chrome.json`](../eval/results/soak-v1.7.0-chrome.json) |
+| Firefox | Mozilla Firefox 161.0 | 1,803 s | 8,179 | 0 | 0.917x | 1.028x, pass (+316 kB) | 0 | [`soak-v1.7.0-firefox.json`](../eval/results/soak-v1.7.0-firefox.json) |
+
+Memory observations: both runs passed the flashbrowse leak gate. Chrome ended at
+1.017x of its steady-state baseline (+184 kB) with a +611 kB/h slope
+(`trend_r2` 0.751), projecting 11,387 kB after one hour against a 10,592 kB
+baseline. Firefox ended at 1.028x (+316 kB) with a +616 kB/h slope
+(`trend_r2` 0.246), projecting 12,168 kB against an 11,236 kB baseline. Neither
+trend is significant: both `r2` values are below the 0.8 the trend gate requires,
+and both projections sit far under the 1.5x threshold. The Chrome fit is
+noticeably tighter than the Firefox one, so its slope is the one to watch on a
+longer run even though the gate passes. The gate evaluates a 435 to 436 second
+window, so a slope on its own is not a leak verdict. Separately, the managed
+Firefox process grew from 498,920 kB to 551,540 kB across the run, while the
+managed Chrome process fell from 1,301,520 kB to 1,255,612 kB. Browser RSS is
+recorded but does not gate the soak.
+
+The report process counts use argv matches for managed profile names. See the
+JSON reports for the full timelines, RSS, and error details.
+
+The current `scripts/soak.mjs` records managed browser RSS and process counts by
+matching process arguments for flashbrowse-managed profile names. The JSON
+fields retain `chrome` in their names, but the match also includes Firefox.
+The orphan-process count is informational and does not fail the soak, so check
+process cleanup separately before using it as a release gate. An earlier session
+did leave one behind: a flashbrowse-managed headless Firefox
+(`--profile /tmp/flashbrowse-ff-413774-efc880dacd1b0f62`) was found alive for
+2.84 hours, reparented to `systemd --user` with no owning flashbrowse process.
+Neither run recorded above produced it, but it is a real process-cleanup
+observation worth tracking.
+
+#### Marks and `select` feature soak
+
+The release soaks above drive the `v15` suite, which never asks for a marked
+screenshot or a combobox selection, so they prove the engine survives and say
+nothing about those two paths. A separate sustained test covers them: every round
+opens the marks fixture, takes a marked capture, opens the combobox fixture and
+selects an option, then asserts the mark count did not drift, the selection
+landed, the last tenth of the rounds is not three times slower than the first
+tenth, and no browser context leaked.
+
+Measured on 2026-12-03 at 200 rounds per engine, run one after the other, on the
+same final binary as the release soaks above:
+
+| Engine | Rounds | Wall clock | Marks per capture | Contexts leaked |
+|---|---:|---:|---:|---:|
+| Chrome | 200 | 494 s | 1, stable | 0 |
+| Firefox | 200 | 500 s | 1, stable | 0 |
+
+The round count comes from `FLASHBROWSE_FEATURE_SOAK_ITERATIONS`; the default of
+25 keeps the normal suite quick. This is a correctness and degradation check, not
+a benchmark, and it is not part of the release soak gate.
+
+#### Per-engine `browser_open` latency
+
+Both soak reports record per-tool latency. For `browser_open`, the tool the two
+engines share most directly:
+
+| Engine | Calls | p50 | p95 | max |
+|---|---:|---:|---:|---:|
+| Chrome | 445 | 1,370 ms | 1,447 ms | 1,682 ms |
+| Firefox | 687 | 1,377 ms | 1,487 ms | 3,030 ms |
+
+The two p50 values are 7 ms apart. The soak drives one long-lived MCP session
+and `browser_open` reuses a connected session rather than launching a browser,
+so this measures navigation and settle, not startup. Firefox's higher `max` is
+consistent with a session relaunch during that run.
+
+This does not mean the two engines cost the same to start. A CLI
+`flashbrowse open` launches a fresh browser on every call, and Firefox startup
+is slower there. Measured ad hoc on 2026-12-03 against `https://example.com`, a
+cold CLI open took about 1.84 s on Chrome and about 3.22 s on Firefox, while
+attaching to an already-running Firefox took about 1.83 s. Those ad hoc figures
+are not retained as repo artifacts and are not release evidence; they are here
+only to show where the difference lives. Re-measure for your own host before
+quoting them.
 
 Known limits of the text tree:
 
 - **Nesting is approximate.** Output is indented by semantic depth up to 128
   levels. This suggests containment, but does not provide exact DOM ancestry
   or geometry.
-- **No geometry.** No bounding boxes or coordinates. `browser_screenshot`
-  returns pixels on the same session, but no set-of-marks overlay, so a vision
-  model can look and still has to act through the text tree's IDs.
+- **No geometry in the text tree.** The tree itself carries no bounding boxes
+  or coordinates. `browser_screenshot` returns pixels on the same session, and
+  `browser_screenshot {marks: true}` returns those pixels with a numbered tag
+  drawn on every action ID that intersects the capture plus a text list of the
+  marks, so a vision model can look and act by number. The tags are composited
+  after capture and the tree is unchanged. The text tree still has no
+  coordinates.
 - **Spatial and visual tasks are out of scope** for the text tree: canvas,
   charts, color, drag distance, map clicks.
 - **Truncation.** Names longer than 120 characters and extras longer than 80
@@ -260,7 +390,7 @@ change between navigations.
 
 ### Where the rivals still win
 
-- Cross-browser (Firefox/WebKit), trace viewer, visual regression tooling.
+- Cross-browser performance comparisons (Firefox/WebKit), trace viewer, visual regression tooling.
 - Pixel-perfect rendering, WebGL, extensions - flashbrowse is an agent layer
   on top of Chrome, not a replacement for it.
 - A one-off snapshot where a partially rendered page is acceptable.

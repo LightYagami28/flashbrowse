@@ -4,6 +4,291 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-03
+
+### Added
+- Full Firefox WebDriver BiDi engine support (`--engine firefox`, `FLASHBROWSE_ENGINE`,
+  `--firefox-path`/`FIREFOX_PATH`, `--bidi-url`) without `geckodriver`:
+  - `flashbrowse-bidi`: async WebSocket transport (`BidiClient`), `BidiEventEmitter`,
+    managed headless `FirefoxProcess` launcher with startup/BiDi profile prefs and
+    process-group cleanup, and typed protocol modules (`session`, `browser`,
+    `browsingContext`, `script`, `input`, `network`, `storage`, `emulation`, `permissions`).
+  - `flashbrowse-core`: `BiDiDriver` + DOM-to-`AXNode` extractor (`bidi_ax.js`)
+    preserving visible text, document order, open and closed shadow roots, and
+    same-origin and cross-origin iframes, plus full `BidiSession` parity (`open`, `act`, `fill_form`, `select`,
+    `drag_and_drop`, `upload_files`, `wait_for`, `back`/`forward`/`reload`,
+    screenshots + clip + PDF export, tabs/popups, isolated `userContext`s,
+    console/network logs + response bodies, route mocking/blocking, emulation,
+    permissions, native dialogs, storage state, and persistent detach/re-attach).
+  - `flashbrowse-cli` and `flashbrowse-mcp`: wired engine selection through all CLI
+    commands, persistent session files, `doctor` health checks, and `bench`.
+  - Live Firefox BiDi integration coverage in `flashbrowse-bidi`, `flashbrowse-core`,
+    and `flashbrowse-mcp` (`mcp_firefox_e2e`).
+- Eval harness capability suite under `eval/tasks/capabilities/` (7 tasks:
+  `fill-form-batch`, `wait-delayed-dom`, `wait-delayed-shadow`,
+  `dialog-prompt-accept`, `popup-tabs-roundtrip`, `console-token-grounding`,
+  `network-failed-url-grounding`) backed by 6 new test fixtures in
+  `crates/flashbrowse-core/tests/fixtures/`.
+- Live Playwright baseline driver in `eval/lib/playwright-driver.js` for Arm E
+  (live browser context, `ariaSnapshot()` YAML observations, `playwright_*`
+  actions, and live `checkSuccess` evaluation including `evaluate` criteria).
+- Eval harness only (`node eval/run.mjs`): dynamic MCP `tools/list` loading with
+  `--tool-set minimal|full` (default `full`) and `--exclude-tools` (default
+  `browser_evaluate`). CLI dump observations remain available for size
+  measurement; `eval/run.mjs` rejects them for task scoring because their
+  action IDs are not grounded in the live MCP session. These flags do not exist
+  on the `flashbrowse` binary.
+- Firefox 161.0 provisioning in the Linux, macOS, and Windows test matrix, with
+  `FLASHBROWSE_REQUIRE_FIREFOX=1` guards so live BiDi tests fail in CI when
+  Firefox discovery fails and skip locally when Firefox is absent.
+- Task input SHA-256 and resolved URL provenance in eval artifacts, and an
+  initial-state verifier that distinguishes unreachable pages and missing
+  selectors from criteria that simply need an agent action.
+- Eval test suite (`cd eval && npm test`): unit tests (`eval/tests/agent.test.mjs`),
+  local fake-LLM multi-tool E2E test (`eval/tests/e2e-fake-llm.test.mjs`), and
+  end-to-end 7-task solvability verification for both Arm A and Arm E
+  (`eval/tests/capabilities.test.mjs`).
+- Refreshed dry-run and 20-fixture `arm-sizes.json` artifacts under
+  `eval/results/`, plus post-v1.6.1 OpenRouter re-baseline results in
+  `EVAL.md` and `eval/results/v1.6.1-*.json` (30/30 Arm A pilot, 27/30 Arm E
+  Playwright pilot, and 7/7 vs 6/7 capabilities).
+- Release runbook updates for paired 30-minute Chrome and Firefox soaks using
+  the same final binary, including recorded binary SHA-256 and honest notes on
+  argv-based browser memory/process measurements.
+- Set-of-marks screenshots: `browser_screenshot` accepts `marks: true` and
+  returns a PNG with a numbered tag drawn on every action ID that intersects the
+  capture, plus a text block listing those marks. Labels are composited onto the
+  PNG after capture (`flashbrowse-core::marks`), so the page, the accessibility
+  tree, and later screenshots are never touched, and a cancelled capture cannot
+  leave a label behind. Marks are reported in document CSS pixels and mapped
+  through the capture's own origin and scale, so viewport captures, full-page
+  captures, element clips, and a device pixel ratio other than 1 are all
+  correct. An element outside the captured region is not marked.
+- `select` now drives framework comboboxes (`role="combobox"`,
+  `aria-haspopup="listbox"`, or a wrapper around one) as well as native
+  `<select>` elements: the control is opened with a real click, the option list
+  is read from the popup this combobox owns, the matching option gets a real
+  click, and a combobox that only renders options after typing is typed into
+  first. Matching now strips zero-width characters, trims and collapses
+  whitespace, compares the option label case-sensitively with the option value
+  as an exact fallback, and never selects a disabled option. `input` is
+  dispatched before `change` and both are `composed`, matching the reference
+  implementations.
+- Fault-injection coverage: a call that is never answered must time out
+  (`CdpError::Timeout` after `CALL_TIMEOUT`), an oversized WebSocket frame and a
+  close frame must fail the pending call and mark the client dead, killing the
+  browser must fail in-flight calls with `CdpError::Disconnected` and make later
+  calls fail immediately, and a server that hangs, truncates a response, or
+  stops must not hang or poison the session.
+- Isolated browser context cleanup is now verified: `close_isolated_context`
+  checks `Target.getBrowserContexts` and retries once before reporting
+  `ContextNotDisposed`, and a test proves Chrome no longer lists a context after
+  an explicit close, after repeated create/close cycles, after the session is
+  dropped without a close, and after the context was already dropped out of
+  band.
+- MCP `tools/call` deadline and capture-restore wait are injectable for tests
+  (120 s and 16 s by default), with an end-to-end test that a hanging tool call
+  returns `-32603`, names the deadline, and leaves the connection usable.
+
+### Fixed
+- `flashbrowse open --session-id <id>`: refuse a second call while the recorded
+  browser for that id is still alive, instead of launching another browser and
+  overwriting the session record, which orphaned the first browser and left
+  `close` unable to stop it. A record whose browser is already gone is discarded
+  and the call proceeds. Two regression tests cover both paths.
+- Element-clipped screenshots on a scrolled page captured the wrong region.
+  `DOM.getBoxModel` returns viewport-relative quads while a
+  `Page.captureScreenshot` clip is document-relative, so the clip was placed at
+  the element's viewport offset instead of its document position. The clip now
+  adds the visual viewport offset (`Page.getLayoutMetrics`). A regression test
+  captures a button below the fold on a scrolled page and asserts the pixels are
+  the button, not the spacer at the same viewport offset.
+- Dropping an isolated session without an explicit close leaked its browser
+  context until the CDP connection dropped. `CdpSession` now disposes a context
+  id that is still set on drop, and switching tabs no longer disposes the
+  context the replacement session just inherited.
+- `select` with a text that matches no option, or on a target that is neither a
+  `<select>` nor a combobox, is now an error instead of a silent success: the
+  selection is left unchanged and the no-match error lists the available
+  options. This is a behavior change from v1.6.1, where the outcome was only
+  written to the stderr log and the call still returned a tree.
+- `select` on a framework combobox reported success even when the option click
+  missed. The popup closing or the value changing is now required, and a click
+  that did neither is an error. A failed `select` also sends Escape to dismiss
+  the popup and rebuilds the action map, so the IDs the caller holds still
+  describe the page. Dismissal depends on the page handling Escape; a combobox
+  that ignores it keeps its popup open and the rebuilt tree describes that.
+- `select` on a combobox inside a same-process iframe clicked the wrong element:
+  `getBoundingClientRect` is frame-local while `Input.dispatchMouseEvent`
+  coordinates are in the top frame's viewport, and the owner frame offset is
+  only known for a cross-origin frame. The page script now walks its own frame
+  chain and reports whether it applied an offset, so neither case double-counts.
+  A new fixture and test cover it.
+- `select` scanned the whole document for `[role="option"]`,
+  `[role="menuitem"]`, `[role="menuitemradio"]` and `[data-value]`, so a
+  navigation menu or an unrelated element earlier in the DOM could be clicked
+  instead of the popup's option. Candidates are now scoped to the element named
+  by `aria-controls` / `aria-owns`, else a visible listbox or menu, else
+  `role="option"`; several matches resolve to the one nearest the combobox, and
+  an option under an `aria-hidden` or `pointer-events: none` ancestor is
+  rejected.
+- `select` typed into a filtering combobox by clicking it again, which closes a
+  toggle-style popup, and typed into the wrapper rather than the input. Typing
+  now focuses the editable control directly and never clicks.
+- `select` no-match errors reported the post-typing filtered list, which was
+  empty for a combobox that only renders options after typing. The error now
+  lists what the popup offered before any typing.
+- `select` now compares the option `value` with the same normalization as the
+  label, treats an option inside a disabled `optgroup` or an `aria-disabled`
+  ancestor as disabled, prefers the option text over `aria-label`, and dispatches
+  `change` as `composed` to match `input`.
+- A marked screenshot could list a mark whose number was never drawn: the tag
+  was skipped when it did not fit the picture, which an element clip makes as
+  small as the element, while the mark stayed in the listing. The tag now
+  shrinks to fit, and a mark whose number still cannot be drawn is dropped from
+  the listing and the text block.
+- A marked screenshot's text listing was unbounded in count and name length,
+  and a name containing a newline broke the one-line-per-mark shape. The listing
+  is capped at 200 marks and 120 characters per name, names are whitespace
+  collapsed with quotes swapped, and the truncation is reported.
+- Marked screenshots issued one geometry round trip per action ID with no cap,
+  and decoded an arbitrarily large PNG into a full RGBA buffer. At most 500 IDs
+  are collected and the remainder is reported, a capture above 64 megapixels is
+  refused with an error naming the size, and a capture with nothing to mark is
+  returned byte for byte instead of being decoded and re-encoded.
+- `select_tab` could destroy a live browser context: the replacement session was
+  given the context id before its state restore ran, so a failed restore (or a
+  panic inside it) dropped the replacement with the id still set and disposed
+  the context the caller was still attached to. The id now moves at the commit
+  point only.
+- `close_isolated_context` could turn a successful close into an error, because
+  the `Target.getBrowserContexts` verification propagated its own failure and
+  raced the removal it had just observed. Verification is now advisory, a
+  context Chrome already dropped counts as closed, and whenever the context may
+  still exist the cleanup guard stays armed so its drop retries.
+- `Target.getBrowserContexts` no longer defaults a missing `browserContextIds`
+  to an empty list, which would have made every disposal look verified. The two
+  verification outcomes that a real browser never produces (an unreadable
+  answer, and a context Chrome keeps listing) are now covered by injected
+  faults, so the advisory branch and the `ContextNotDisposed` retry are tested
+  instead of assumed.
+- A sustained marks-and-select feature soak now runs on both engines. The
+  release soaks drive the `v15` suite, which never asks for a marked screenshot
+  or a combobox selection, so they proved the engine survives and said nothing
+  about these two paths.
+- The MCP `tools/call` and capture-restore test overrides now reset through a
+  `Drop` guard, so a failing assertion can no longer leave a shortened deadline
+  in place for every later test in the binary.
+- A marked screenshot's text block was counted as an action tree in
+  `~/.cache/flashbrowse/metrics.jsonl`, because its lines start like tree lines.
+  `browser_screenshot` no longer contributes to the action count.
+- `scripts/soak.mjs` runs, and the two transport fault tests, no longer claim
+  coverage they do not have: the `CALL_TIMEOUT` test waits the real 15 s and
+  asserts the elapsed time instead of relying on a paused clock that never
+  reached the timer, and the browser-kill test now polls the call so the
+  request is genuinely in flight when the browser dies. The page-level fault
+  tests assert the fault was injected, and the fault server's `stop` joins its
+  threads so the port is really released.
+- `flashbrowse-cli`'s orphan-guard regression test no longer fails with
+  `ETXTBSY` when another process still has the stand-in script open for
+  writing: the script path is unique per run and the spawn retries briefly.
+- `eval/run.mjs`: push the assistant message once per multi-tool-call turn,
+  strip non-standard `usage` fields before appending to `messages[]`, check
+  `tool_calls` before `DONE`, return malformed/failing tool calls as `TOOL_ERROR`
+  tool results instead of aborting trajectories, reject tool calls not exposed
+  in that run, validate multi-tool call IDs, add binary preflight checks, and
+  wrap `mcp.initialize()` inside `try ... finally` so subprocesses do not leak.
+- `eval/lib/llm.js`: retry `429`/`5xx` and transient network failures honoring
+  `Retry-After`, parse HTML/non-JSON error responses safely, and add request
+  timeouts.
+- `eval/lib/mcp.js`: fix `isError` indentation, add `listTools()` and
+  `callToolRaw()`, and reject pending requests on process error, exit, or timeout.
+- `eval/verify-tasks.mjs` and `eval/with-fixtures.mjs`: recurse into all task
+  subdirectories (fail on 0 tasks), support and offline-compile `evaluate`
+  criteria, gate live external `real-web` URL navigation behind `--check-live-urls`,
+  default child `cwd` to `eval/` (with `--cwd` override), and poll fixture
+  server readiness instead of sleeping 400 ms.
+- `EVAL.md` and `eval/README.md`: document task-scored Arm A (live MCP nested)
+  and Arm E, mark CLI `flat`/`b`/`c`/`d` dump arms observation-only, withdraw
+  ungrounded historical dump-arm scores, refresh dry-run and 20-fixture
+  size tables, add the `v1.6.1` OpenRouter re-baseline tables, and clearly
+  label historical pre-1.6.1 pilot rows as stale provenance.
+- `eval/verify-tasks.mjs`: report fixture/live URL reachability and initial
+  criterion satisfaction separately, and identify task definitions by source
+  file and SHA-256 in verification output.
+- `flashbrowse-bidi`: accept `option` as a chord alias for `Alt` in
+  `webdriver_key_value`, so `press_key("Option+K")` no longer sends an invalid
+  WebDriver key value on Firefox, and keep the accepted aliases in one table
+  (`flashbrowse_core::actions::keys::MODIFIER_ALIASES`) that the key-coverage
+  test walks.
+- `flashbrowse-bidi`: bound the outbound channel send by the call timeout and
+  share one deadline between the send and the response, so a call can no longer
+  take twice its timeout.
+- `flashbrowse-bidi`: keep draining Firefox stderr for the process lifetime, keep
+  an 8 KiB tail that includes the final unterminated line, and report the exit
+  code when Firefox exits before publishing its endpoint.
+- `flashbrowse-bidi`: bound the `--version` probe (10s, child killed on timeout
+  and on drop) so a hanging wrapper script can no longer stall
+  `flashbrowse doctor`, and probe it before launching a session.
+- `flashbrowse-bidi`: never delete or adopt a pre-existing profile path. The
+  collision loop creates non-recursively, so a directory or symlink planted in
+  the race window is stepped around instead of being chmod'ed through.
+- `flashbrowse-bidi`: `NAVIGATE_TIMEOUT` (30s) for `browsingContext.navigate`, and
+  `reload` no longer sends the `ignoreCache` argument Firefox rejects. A hard
+  reload bypasses the cache around the call instead.
+- `flashbrowse-bidi`: `script.addPreloadScript` errors when the response carries
+  no script id instead of registering one under `""`.
+- `flashbrowse-bidi`: `remote_value_to_json` substitutes a visible marker and
+  logs a warning past the 64-level depth limit instead of returning a silent
+  `null`, and the `node` arm no longer bypasses the depth guard.
+- `flashbrowse-core`: capture closed shadow root content on Firefox through a
+  session-wide preload hook. A document that had already loaded before the hook
+  was installed keeps its closed roots invisible until its next navigation.
+- `flashbrowse-core`: a BiDi transport or protocol failure, including a navigate
+  timeout, now surfaces as `CoreError::Bidi` instead of reading as a browser
+  error page.
+- `flashbrowse-core`: register the local BiDi event receivers before enabling the
+  server-side event stream and before installing the intercept, so events emitted
+  during session setup are no longer dropped. A debug assertion guards the
+  ordering.
+- `flashbrowse-core`: fetch every Firefox browsing context concurrently (four at a
+  time) and restore the depth-first order before assembly, which cuts the worst
+  case from about 45s per browsing context. There is deliberately no frame cap,
+  so no visible text is dropped.
+- `flashbrowse-cli`: restrict `--engine` to `chrome|chromium|firefox`, reject an
+  explicit binary path for the engine that is not selected (`doctor` is exempt
+  because it probes both browsers), and reject an explicit `--engine` on `act`
+  that disagrees with the session record.
+- `flashbrowse-cli`: session records carry a `schema` version, and `close` keeps
+  an owned profile when it refuses to kill a live pid.
+- `flashbrowse-cli`: `doctor` treats a Firefox that cannot report its version as a
+  failure instead of reporting an unknown version as healthy.
+- `flashbrowse-mcp`: validate the engine configuration before serving instead of
+  failing on the first `browser_open`.
+- `eval/run.mjs`: a run whose criteria already held without a single tool call is
+  no longer scored as a pass (`no_tool_calls`, or `dry_run` for a dry run), with
+  the raw verdict kept in `criteria_met`.
+- `eval/report.mjs`: refuse to summarize a dry run, add `--initial-state` for its
+  `criteria_met` counts, and print the harness fingerprint, LLM provenance, and
+  both arm timeout budgets the artifacts already recorded.
+- `eval/summarize-runs.mjs`: publish a dry run's initial-state counts instead of a
+  pass rate.
+- `eval/run.mjs` and `eval/lib/llm.js`: record LLM provenance per artifact (null
+  for a dry run, which never requests a completion) and report `llm_live` only
+  when a hosted provider key was present.
+- `eval/run.mjs`, `eval/run-batch.mjs`, and `eval/lib/playwright-driver.js`:
+  validate `--playwright-action-timeout-ms` instead of silently ignoring a bad
+  value, and pass it through from a batch manifest.
+- `eval/lib/provenance.js`: fail when a listed scoring source is missing instead of
+  hashing around it, and include the fingerprinting module itself.
+- `scripts/soak.mjs`: record the suite, the parsed browser version plus doctor's
+  full detail, the host, and the load averages, and keep the browser version when
+  `doctor` exits non-zero.
+- Docs: `docs/usage.md` documents the closed shadow root limitation and the
+  cross-engine path rule, `EVAL.md` reports the eval suite size and the WP4
+  initial-state counts from re-run artifacts, and `eval/README.md` documents the
+  new failure categories, flag, and provenance fields.
+
 ## [1.6.1] - 2026-11-30
 
 ### Fixed
@@ -38,7 +323,6 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
   been short-circuited to the session's nested rendering, so `axtree` and
   `axtree-nested` returned byte-identical payloads and the eval's flat and
   nested observation arms compared the same thing.
-
 - Test flake: `pipe_reader_eof_cancels_a_writer_blocked_inside_io` asserted the
   blocked writer had been dropped the instant the call failed, but the writer is
   torn down by a separate task, so the assertion raced that task's scheduling

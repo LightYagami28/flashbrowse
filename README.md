@@ -5,26 +5,27 @@
 # flashbrowse
 
 A single-binary browser controller and token-compression engine for LLM agents,
-written in Rust.
+written in Rust. Official documentation is at [nhrdev.com/flashbrowse/docs](https://nhrdev.com/flashbrowse/docs).
 
-- Uses Chrome through the Chrome DevTools Protocol, with POSIX pipe transport
-  where supported and WebSocket transport for attachment and persistent
-  sessions.
+- Uses Chrome through the Chrome DevTools Protocol (default, with POSIX pipe
+  transport where supported and WebSocket transport for attachment and
+  persistent sessions) or Firefox natively through WebDriver BiDi (`--engine firefox`).
 - Compresses the accessibility tree into an action-oriented text view while
   preserving visible content and document order.
 - Provides a native MCP stdio server for Claude Code, Cursor, Codex, and other
   MCP clients.
-- Runs without Python, Node, or JVM dependencies. Chrome is a separate system
-  dependency: `flashbrowse setup` downloads a managed Chrome for Testing build,
-  or point flashbrowse at a Chrome you already have.
+- Runs without Python, Node, or JVM dependencies. Chrome or Firefox is a
+  separate system dependency: `flashbrowse setup` downloads a managed Chrome
+  for Testing build, or point flashbrowse at an installed Chrome or Firefox.
 
 Stealth helps with basic bot checks, but does not hide canvas, audio, or TLS
 fingerprints. `select` matches an option's text or value. Markdown extraction
 is lightweight and does not replace a full article parser.
 
-Firefox support is not production-ready. The `flashbrowse-bidi` crate contains
-Firefox discovery and launch groundwork; active browser sessions still use
-Chrome. See the [roadmap](https://github.com/nhrbuilds/flashbrowse/blob/main/README.md#roadmap-for-170)
+Firefox WebDriver BiDi sessions are available via `--engine firefox` (or
+`FLASHBROWSE_ENGINE=firefox`), `--firefox-path`/`FIREFOX_PATH`, and `--bidi-url`,
+launching headless Firefox directly without `geckodriver`. See the
+[usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
 and [architecture guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/architecture.md).
 
 ## Install
@@ -50,6 +51,11 @@ flashbrowse open https://example.com
 flashbrowse mcp
 ```
 
+Firefox is not installed by `flashbrowse setup`. Install Firefox separately,
+then select it for a command with `--engine firefox` or set
+`FLASHBROWSE_ENGINE=firefox` for an MCP server. Pass `--firefox-path` or
+`FIREFOX_PATH` when it is not discoverable on `PATH`.
+
 On Linux, `flashbrowse setup` downloads a browser binary but installs no system
 packages. Chrome needs its own shared libraries, and the section below lists
 them. macOS and Windows need nothing extra for the browser.
@@ -62,7 +68,8 @@ cargo install --locked --git https://github.com/nhrbuilds/flashbrowse flashbrows
 
 flashbrowse is not published on crates.io, npm, or Homebrew.
 
-See the [usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
+See the [official documentation](https://nhrdev.com/flashbrowse/docs) or the repository
+[usage guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/usage.md)
 for CLI commands, browser profiles, contexts, files, dialogs, and MCP setup.
 
 ## Requirements and platform support
@@ -73,11 +80,10 @@ development setup for this repository.
 - **Native release targets:** Linux x86_64 and aarch64 with glibc 2.39 or newer,
   macOS x86_64 and arm64, and Windows x86_64. The glibc requirement applies only
   to Linux.
-- **Browser:** Chrome or Chromium, or the managed Chrome for Testing build from
-  `flashbrowse setup`. The benchmarks and soaks in this repository were recorded
-  against Chrome 147. Firefox is not production-ready: the `flashbrowse-bidi`
-  crate holds discovery and launch groundwork only, so active sessions run on
-  Chrome.
+- **Browser:** Chrome or Chromium (default, or managed Chrome for Testing from
+  `flashbrowse setup`), or Firefox with `--engine firefox` (WebDriver BiDi).
+  CI provisions Firefox 161.0 for integration coverage. Chrome benchmarks and
+  soaks recorded here used Chrome 147.
 
 The Linux binaries are dynamically linked to glibc. They are not fully static
 binaries.
@@ -222,7 +228,7 @@ single large session or tool file:
 | Crate | Responsibility |
 |---|---|
 | `flashbrowse-cdp` | Chrome launch, CDP protocol calls, event handling, and transport |
-| `flashbrowse-bidi` | Firefox discovery and launch groundwork |
+| `flashbrowse-bidi` | Firefox launch, WebDriver BiDi protocol calls, event handling, and WebSocket transport |
 | `flashbrowse-core` | Browser session, actions, tree compression, policies, and observability |
 | `flashbrowse-mcp` | MCP framing, request recovery, and tool handlers |
 | `flashbrowse-cli` | CLI commands and persistent session files |
@@ -230,23 +236,36 @@ single large session or tool file:
 See the [architecture guide](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/architecture.md)
 for module responsibilities and change entry points.
 
-## Roadmap for 1.7.0
+## Current feature scope
 
-Working plan, not a release promise.
-
-### Maintainer focus
-
-- **Firefox through BiDi:** continue from discovery and launch groundwork
-  toward browser sessions and accessibility-tree support. Chrome remains the
-  production backend until tree and action behavior has passing coverage.
-- **Candidates to pull forward (higher user value than Firefox):** set-of-marks
-  screenshots (`browser_screenshot --marks`) so vision models can act, and
-  `select` support for framework comboboxes that are not native `<select>`
-  (native `<select>` works as of 1.6.1). These close documented limitations and
-  are smaller than the BiDi driver.
-- **Recovery and performance gates:** extend fault-injection and context
-  cleanup coverage. Keep sequential p95 comparisons reproducible before
-  changing shared session or transport behavior.
+- **Firefox through BiDi:** selectable with `--engine firefox` or
+  `FLASHBROWSE_ENGINE=firefox`; Chrome CDP remains the default. Firefox 161.0
+  is provisioned in CI for integration coverage. This is compatibility
+  coverage, including live same-origin and cross-origin in-process iframe
+  tree/action regressions, not a matched performance or live-site accuracy
+  benchmark. An out-of-process (cross-site) iframe is not covered: its content
+  is absent from the tree, so it has no action IDs.
+- **Set-of-marks screenshots:** `browser_screenshot` accepts `marks: true` and
+  returns a PNG with a numbered tag drawn on every action ID that intersects
+  the capture, plus a text list of those marks. The numbers are the same
+  `action_id` values `browser_act` accepts. Labels are composited after
+  capture, so the page, the accessibility tree, and later screenshots are
+  untouched.
+- **Combobox selection:** `select` drives a native `<select>` without opening
+  its popup, and a framework combobox (`role="combobox"`,
+  `aria-haspopup="listbox"`, or a wrapper around one) with real clicks,
+  including options inside open shadow roots and comboboxes that only render
+  options after typing. A text that matches no option is now an error instead
+  of a silent no-op.
+- **Known gaps:** a framework combobox cannot select an option inside a closed
+  shadow root, because the option search cannot see it. An out-of-process
+  (cross-site) iframe is not in the accessibility tree at all, so nothing inside
+  it has an action ID. A same-host cross-origin iframe is in-process and works.
+  Both limits are locked by
+  `crates/flashbrowse-core/tests/select_limitations.rs`.
+- **Release evidence:** v1.7.0 paired per-engine reliability soak reports are
+  retained in [docs/benchmarks.md](docs/benchmarks.md). They are not a matched
+  performance or live-site accuracy benchmark.
 
 ### Good contributor areas
 
@@ -258,9 +277,9 @@ Working plan, not a release promise.
 - Improve benchmark and soak report readability without changing settle
   conditions or tree-compression behavior.
 
-The maintainer is reserving the Firefox BiDi driver, CDP transport, core
-`BrowserSession` recovery, settle loop, compressor semantics, and p95 gates.
-Please open an issue before making broad changes in those areas. See
+Shared browser recovery, the settle loop, compressor semantics, and release
+performance gates are architecture-sensitive. Please open an issue before
+making broad changes in those areas. See
 [contribution requirements](https://github.com/nhrbuilds/flashbrowse/blob/main/CONTRIBUTING.md)
 for test and report expectations.
 
@@ -285,9 +304,12 @@ not interpret them as proof that every workload improved.
 | Corrected v1.6.0 local 30-minute soak on Linux ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.6.0-corrected-30min.json)) | 5,249 calls, 0 errors, drift 0.971x, flashbrowse RSS 9,952 to 9,944 kB |
 | v1.6.0 warm open, 15 pages x 30 opens | p50 487 ms, 0 errors, no unstable pages |
 | v1.6.0 fidelity, fixture and `example.com` | 0 missing text, 93.2% / 90.4% tree reduction |
+| v1.7.0 Chrome 30-minute `v15` soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.7.0-chrome.json)) | 5,503 calls, 0 errors, drift 1.000x, leak gate passed |
+| v1.7.0 Firefox 30-minute `v15` soak ([report](https://github.com/nhrbuilds/flashbrowse/blob/main/eval/results/soak-v1.7.0-firefox.json)) | 8,124 calls, 0 errors, drift 0.918x, leak gate passed |
 
-Except for the corrected-source run described below, these are historical
-observations associated with v1.6.0 builds. The soak reports named `final` are
+Except for the two v1.7.0 rows above and the corrected-source run described
+below, these are historical observations associated with v1.6.0 builds. The
+soak reports named `final` are
 associated with the published build that was later withdrawn; the `pre-fontfix`
 reports describe earlier measurements. The soak JSON does not record source
 revisions or binary checksums, so filenames cannot prove the exact executable
@@ -335,16 +357,38 @@ end-to-end, 4 CDP argument-shape tests in
 `Runtime.callFunctionOn` `arguments` list holds `CallArgument` objects. For the
 duplicate-`nodeId` fix: 4 compressor tests, one of which is the guard that a
 duplicate between nodes that can render still falls back. For the flat/nested
-`dump` fix: 1 CLI test. The workspace suite now stands at 274 tests, still with
-0 failures and 0 dependency skips under `FLASHBROWSE_REQUIRE_TEST_DEPS=1`. The
+`dump` fix: 1 CLI test. The workspace suite stood at 274 tests at that point,
+with 0 failures and 0 dependency skips under `FLASHBROWSE_REQUIRE_TEST_DEPS=1`. The
 `select` tests assert the value the action reports, or read the option's value
 back from the page, because a successful exit code is not proof the option
 changed; every new test fails against the code it fixes.
 
-Details, methods, limitations, and soak records are in the
-[benchmark report](https://github.com/nhrbuilds/flashbrowse/blob/main/docs/benchmarks.md).
-Accuracy and task-evaluation limits are in
-[EVAL.md](https://github.com/nhrbuilds/flashbrowse/blob/main/EVAL.md).
+The workspace suite stands at 392 tests, with 0 failures and 1 intentionally
+ignored CDP documentation example, under `FLASHBROWSE_REQUIRE_TEST_DEPS=1` and
+`FLASHBROWSE_REQUIRE_FIREFOX=1` so no browser suite can silently skip. The
+v1.7.0 work contributes: set-of-marks geometry and compositing (12 unit, 8 Chrome
+integration, 1 Firefox, 1 MCP end-to-end), framework combobox `select` (12
+Chrome integration, 2 Firefox), transport fault injection (4), page-level fault
+injection (3), isolated context cleanup and its verification branches (6), 5 MCP
+deadline and override tests, 1 `select_tab` context-ownership regression test, 1
+key-event test, and a sustained marks-and-select feature soak (1 Chrome, 1
+Firefox). Six tests were added after that count: a browser-level contenteditable
+guard (1), a `bench` smoke test (1), cross-origin in-process iframe `select` and
+`click` (2), and the two locked limitations, closed shadow root and
+out-of-process frame (2). The remainder over the 274-test v1.6.0 baseline is the
+Firefox BiDi engine suites. Formatting and Clippy pass, and `cd eval && npm test`
+passes 31 of 31.
+
+### Firefox BiDi measurements
+
+The earlier numeric Chrome versus Firefox comparison has been withdrawn
+because its per-engine result artifacts and exact binary provenance were not
+retained. The paired v1.7.0 runs described in
+[docs/benchmarks.md](docs/benchmarks.md) do retain per-engine reports and
+binary provenance, but they are reliability evidence from a loaded desktop, so
+no performance, memory, or live-site accuracy comparison is claimed from them.
+The soak report's browser RSS and process count are argv-based, informational
+measurements; the orphan-process count does not fail the run.
 
 ## Contributing
 

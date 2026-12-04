@@ -35,9 +35,11 @@
  */
 
 import { spawn } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, writeFileSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execSync } from "node:child_process";
 
@@ -131,6 +133,46 @@ if (!existsSync(BIN)) {
   console.error("build it first: cargo build --release");
   process.exit(2);
 }
+const engine = process.env.FLASHBROWSE_ENGINE ?? "chrome";
+if (engine !== "chrome" && engine !== "firefox") {
+  console.error(`unsupported FLASHBROWSE_ENGINE: ${engine}`);
+  process.exit(2);
+}
+const binarySha256 = createHash("sha256").update(readFileSync(BIN)).digest("hex");
+let binaryVersion = "unknown";
+try {
+  binaryVersion = execFileSync(BIN, ["--version"], { encoding: "utf8" }).trim();
+} catch {
+  console.error(`failed to read version from ${BIN}`);
+  process.exit(2);
+}
+
+// Browser version, so a report says which browser actually served the calls.
+// `spawnSync` rather than `execFileSync`: `doctor` exits non-zero when any check
+// fails, and that is exactly when the browser detail still matters, so the JSON
+// on stdout has to be read even then.
+let browserVersion = "unknown";
+let browserDetail = null;
+{
+  const result = spawnSync(BIN, ["--engine", engine, "doctor", "--json"], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  try {
+    const doctor = JSON.parse(result.stdout ?? "");
+    // `doctor` names the Chrome check "chromium".
+    const checkName = engine === "chrome" ? "chromium" : engine;
+    const check = (doctor?.checks ?? []).find((c) => c.check === checkName);
+    if (check?.detail) {
+      browserDetail = String(check.detail);
+      // `detail` reads "<path> (<version>; session launch passed)".
+      const match = browserDetail.match(/\(([^;)]+)/);
+      browserVersion = match ? match[1].trim() : browserDetail;
+    }
+  } catch {
+    // A report without a browser version is still usable; it just says less.
+  }
+}
 
 // ---------------------------------------------------------------- MCP client
 
@@ -216,10 +258,17 @@ function rssKb(pid) {
   }
 }
 
+function isManagedBrowserLine(line) {
+  return (
+    (line.includes("chrome") && line.includes("flashbrowse-")) ||
+    (line.includes("firefox") && line.includes("flashbrowse-ff-"))
+  );
+}
+
 function chromeCount() {
   try {
     const out = execSync("ps -eo args 2>/dev/null || true", { encoding: "utf8" });
-    return out.split("\n").filter((l) => l.includes("chrome") && l.includes("flashbrowse-")).length;
+    return out.split("\n").filter((l) => isManagedBrowserLine(l)).length;
   } catch {
     return 0;
   }
@@ -233,7 +282,7 @@ function chromeRssKb() {
     );
     let total = 0;
     for (const line of out.split("\n")) {
-      if (line.includes("chrome") && line.includes("flashbrowse-")) {
+      if (isManagedBrowserLine(line)) {
         const parts = line.trim().split(/\s+/);
         total += Number(parts[1]) || 0;
       }
@@ -466,6 +515,8 @@ const errors = [];
 
 let iteration = 0;
 const startedAt = Date.now();
+// Load at run start: a soak on a busy machine is not a soak.
+const loadAvgStart = os.loadavg().map((n) => Number(n.toFixed(2)));
 const deadline = startedAt + args.minutes * 60_000;
 
 // Progress printer (one line every 30 s).
@@ -496,7 +547,7 @@ client.notify("notifications/initialized", {});
 
 console.log(
   `soak starting: ${args.minutes} min, ${args.urls.length} url(s), ` +
-    `interval ${args.interval}ms, pid ${child.pid}`
+    `engine ${engine}, interval ${args.interval}ms, pid ${child.pid}`
 );
 console.log(`initialize -> ${JSON.stringify(init?.serverInfo ?? {})}`);
 
@@ -730,7 +781,24 @@ const lastTenth = summarize(samples.slice(-Math.max(1, Math.floor(samples.length
 const durationSec = (Date.now() - startedAt) / 1000;
 
 const report = {
+  engine,
+  suite: args.suite,
+  binary_path: BIN,
+  binary_version: binaryVersion,
+  binary_sha256: binarySha256,
+  browser_version: browserVersion,
+  browser_detail: browserDetail,
   startedAt: new Date(startedAt).toISOString(),
+  host: {
+    platform: process.platform,
+    release: os.release(),
+    arch: process.arch,
+    cpu_model: os.cpus()?.[0]?.model ?? "unknown",
+    cpus: os.cpus()?.length ?? null,
+    total_mem_gib: Number((os.totalmem() / 1024 ** 3).toFixed(1)),
+  },
+  load_avg_start: loadAvgStart,
+  load_avg_end: os.loadavg().map((n) => Number(n.toFixed(2))),
   durationSec: Math.round(durationSec),
   minutes: Number(args.minutes),
   urls: args.urls,
@@ -754,8 +822,11 @@ const report = {
   memory: {
     rss_flashbrowse_start_kb: timeline[0]?.rssFb ?? 0,
     rss_flashbrowse_end_kb: timeline.at(-1)?.rssFb ?? 0,
+    rss_managed_browser_start_kb: timeline[0]?.rssChrome ?? 0,
+    rss_managed_browser_end_kb: timeline.at(-1)?.rssChrome ?? 0,
     rss_chrome_start_kb: timeline[0]?.rssChrome ?? 0,
     rss_chrome_end_kb: timeline.at(-1)?.rssChrome ?? 0,
+    managed_browser_processes_end: chromeCount(),
     chrome_processes_end: chromeCount(),
     leak_gate: null,
   },
@@ -776,6 +847,8 @@ report.memory.leak_gate = gate.memory;
 writeFileSync(resolve(args.out), JSON.stringify(report, null, 2));
 
 console.log("\n===== SOAK REPORT =====");
+console.log(`engine            ${report.engine}`);
+console.log(`binary            ${report.binary_version} sha256=${report.binary_sha256}`);
 console.log(`duration          ${report.durationSec}s (${report.iterations} iterations)`);
 console.log(`tool calls        ${report.toolCalls} (${report.throughput_per_sec}/s)`);
 console.log(`error rate        ${report.errorCount} (${((report.errorCount / Math.max(1, report.toolCalls)) * 100).toFixed(2)}%)`);
@@ -794,7 +867,14 @@ console.log(
 console.log(
   `memory chrome     ${report.memory.rss_chrome_start_kb}kB -> ${report.memory.rss_chrome_end_kb}kB`
 );
-console.log(`chrome procs      ${report.memory.chrome_processes_end} at exit`);
+console.log(`managed browsers  ${report.memory.managed_browser_processes_end} process(es) at exit (informational only)`);
+console.log(`suite / browser   ${report.suite} / ${report.browser_version}`);
+console.log(
+  `host              ${report.host.platform} ${report.host.release} ${report.host.arch}, ${report.host.cpu_model}, ${report.host.cpus} cpus, ${report.host.total_mem_gib} GiB`
+);
+console.log(
+  `load average      start ${report.load_avg_start.join(" ")} -> end ${report.load_avg_end.join(" ")}`
+);
 console.log(`report written    ${resolve(args.out)}`);
 
 if (gate.errorFail) console.error("soak FAILED: error rate above 5%");

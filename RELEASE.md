@@ -4,15 +4,35 @@
 - [ ] `git status` clean, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (incl. stress)
 - [ ] `cargo build --release --workspace` to verify the optimized release
       profile and panic-unwind requirement.
-- [ ] `node scripts/soak.mjs --minutes 30 --url <url> --out eval/results/soak-vX.Y.Z.json` (machine idle, run against the final release build and attach the report to the release notes).
-- [ ] `node scripts/soak.mjs --minutes 5 ...` smoke (the same harness CI runs)
-- [ ] Re-run the sequential benchmark on an idle machine and update the numbers in `README.md`
+- [ ] Compute and record the final binary's SHA-256. Use that same binary for
+      both engine soaks and keep the reports with the release evidence.
+- [ ] Run a 30-minute sequential Chrome soak on an idle machine:
+      `FLASHBROWSE_ENGINE=chrome node scripts/soak.mjs --minutes 30 --suite v15 --screenshot 5 --interval 250 --bin target/release/flashbrowse --out eval/results/soak-vX.Y.Z-chrome.json`.
+- [ ] Run a separate 30-minute sequential Firefox soak with Firefox 161.0 (or
+      record the exact compatible version used):
+      `FLASHBROWSE_ENGINE=firefox FIREFOX_PATH=/path/to/firefox node scripts/soak.mjs --minutes 30 --suite v15 --screenshot 5 --interval 250 --bin target/release/flashbrowse --out eval/results/soak-vX.Y.Z-firefox.json`.
+- [ ] Check each report's recorded engine, suite, browser version, binary
+      SHA-256, host and load averages, error rate, drift, and memory gate. The
+      browser process count is report-only and does not fail the soak;
+      separately inspect for orphaned managed browser processes.
+- [ ] Run the 5-minute CI soak smoke. CI does not set `FLASHBROWSE_ENGINE`, so
+      that smoke is Chrome-only; the Firefox soak has to be run by hand from
+      the step above. A soak measures repeated tool behavior on the fixture
+      suite; it does not establish live-site accuracy or full feature parity.
+- [ ] Update README benchmark claims only when the supporting per-engine
+      reports and host/browser details are retained.
 - [ ] Bump `workspace.package.version` in `Cargo.toml` and `CHANGELOG.md` with date + highlights
 - [ ] One clean-VM smoke: `curl -fsSL .../install.sh | sh` → `flashbrowse setup` → `flashbrowse open https://example.com` → `flashbrowse mcp` ping
 - [ ] `flashbrowse doctor` passes on the clean VM
 
 ## Push, verify, then tag
-- [ ] Push the release commit to `main` and wait for the branch CI platform test and release-build matrix jobs to pass. The five-target `release.yml` workflow runs only after a version tag is pushed.
+- [ ] Push the release commit to `main` and wait for Linux, Windows, and macOS
+      CI test jobs and the release-build matrix to pass. There is no separate
+      Firefox BiDi job: `ci.yml` sets `FLASHBROWSE_REQUIRE_FIREFOX=1` on every
+      `build-test` matrix leg and provisions Firefox 161.0 there, so review the
+      Firefox results inside the `build + test (<os>)` jobs on Windows and macOS
+      before tagging. The
+      five-target `release.yml` workflow runs only after a version tag is pushed.
 - [ ] Confirm `vX.Y.Z` matches `workspace.package.version` and the `CHANGELOG.md` heading.
 - [ ] Record the verified `main` commit SHA. Create the tag at that SHA (`git tag vX.Y.Z <verified-sha>`) and check that `git rev-parse 'vX.Y.Z^{commit}'` returns the same SHA.
 - [ ] Maintainer reviews the platform results and confirms the release tag.
@@ -55,6 +75,13 @@ The managed archive is a ~100-126 MB download on supported platforms and
 expands to ~205-284 MB on disk. GitHub's cache quota is 10 GB per repository,
 so the browser is downloaded roughly once per Chrome release, not once per CI
 run.
+
+The `build-test` matrix also provisions Firefox 161.0 with the cross-platform
+[setup-firefox action](https://github.com/browser-actions/setup-firefox) for
+the BiDi integration tests. It passes the
+action's executable path through `FIREFOX_PATH` and sets
+`FLASHBROWSE_REQUIRE_FIREFOX=1`; live Firefox tests skip locally when that
+variable is unset and fail in CI if Firefox discovery fails.
 
 ## Observability at release time
 - [ ] `flashbrowse stats --json` shows a healthy error rate (< 1%)

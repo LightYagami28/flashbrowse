@@ -10,14 +10,30 @@ pattern such as MVC onto a command-line and protocol client.
 | Crate | Owns |
 |---|---|
 | `flashbrowse-cdp` | Chrome discovery and launch, CDP protocol wrappers, event delivery, and WebSocket or pipe transport |
-| `flashbrowse-bidi` | Firefox discovery and launch groundwork. It does not provide production browser sessions. |
+| `flashbrowse-bidi` | Firefox discovery and launch, WebDriver BiDi protocol wrappers, event delivery, and WebSocket transport |
 | `flashbrowse-core` | Browser session lifecycle, navigation, user actions, tree conversion, resource policy, stealth, and operation metrics |
 | `flashbrowse-mcp` | MCP JSON-RPC framing, request handling, recovery boundaries, tool schemas, and tool handlers |
 | `flashbrowse-cli` | Command-line parsing, command entry points, session-file persistence, and user-facing output |
 
 Dependencies flow from the CLI and MCP crates into core, and from core into
-CDP. CDP does not depend on core or MCP. This keeps protocol mechanics
-independent of browser-agent policy.
+the selected CDP or BiDi protocol crate. Neither protocol crate depends on core
+or MCP. This keeps protocol mechanics independent of browser-agent policy.
+
+`EngineSession` owns an engine-neutral session and dispatches to Chrome CDP or
+Firefox WebDriver BiDi. Chrome is the default; `--engine firefox` or
+`FLASHBROWSE_ENGINE=firefox` selects Firefox. `EngineSessionConfig` wraps the
+legacy `SessionConfig` and adds `firefox_path` and `bidi_url`. The public
+`BrowserSession` name remains an alias for the concrete Chrome session for
+source compatibility. CLI and engine-aware MCP entry points use
+`EngineSessionConfig`; legacy MCP entry points that accept `SessionConfig`
+continue to select Chrome. `--firefox-path`/`FIREFOX_PATH` selects a local
+binary, while `--bidi-url` connects to a remote BiDi endpoint. Local Firefox
+launches headless on `about:blank` with a managed profile; caller profiles are
+not edited. The launcher does not set Firefox's removed
+`remote.active-protocols` preference. CI uses Firefox 161.0 for integration
+coverage; live regression coverage includes same-origin and cross-origin
+iframes. There is no published matched performance or live-site accuracy report
+for the two engines.
 
 ## Main module boundaries
 
@@ -36,12 +52,15 @@ independent of browser-agent policy.
 
 ### Browser behavior
 
-`flashbrowse-core/src/session.rs` owns the shared `BrowserSession` type,
-configuration, errors, and state used by its implementation modules. The
-inherent methods are grouped by purpose:
+`flashbrowse-core/src/session.rs` owns `EngineSession`,
+`EngineSessionConfig`, shared configuration types, errors, and engine-neutral
+state. `BrowserSession` is a compatibility alias for the concrete Chrome
+session. The inherent methods are grouped by purpose:
 
 | Module | Responsibility |
 |---|---|
+| `session/dispatch.rs` | Public `EngineSession` dispatch between Chrome CDP and Firefox WebDriver BiDi backends |
+| `session/bidi.rs` | Firefox WebDriver BiDi session implementation (`session/bidi/*`) |
 | `session/lifecycle.rs` | Launch, attach, detach, shutdown, and session recovery |
 | `session/navigation.rs` | Open, history navigation, waiting, and settle decisions |
 | `session/actions.rs` | Accessibility tree refresh and click, fill, select, key, and scroll actions |
@@ -51,9 +70,9 @@ inherent methods are grouped by purpose:
 | `session/observability.rs` | Console, network, headers, and route operations |
 | `session/settling.rs` | Shared network activity tracking and settle helpers |
 
-The public types remain exported from `flashbrowse_core::session` and the
-crate root. The module split is intended to keep that API stable while making
-implementation changes easier to locate.
+The public session and configuration types remain exported from
+`flashbrowse_core::session` and the crate root. The module split is intended to
+keep that API stable while making implementation changes easier to locate.
 
 Tree types and rendering are in `tree/node.rs` and `tree/formatter.rs`.
 `tree/compressor.rs` coordinates AX tree conversion. The full-tree and pruned
