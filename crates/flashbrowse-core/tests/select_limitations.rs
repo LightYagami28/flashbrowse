@@ -9,7 +9,9 @@
 //!   accessibility tree, so it has no action ID and no action can target it.
 //!   `Page.getFrameTree` on the main session does not list such a frame. A
 //!   same-host cross-origin frame is in-process and does work, which
-//!   `select_cross_origin.rs` covers.
+//!   `select_cross_origin.rs` covers. A frame only leaves the parent process
+//!   in a browser with renderer process separation, so that assertion needs
+//!   the full Chrome, not chrome-headless-shell.
 //!
 //! These tests assert current behaviour on purpose. Whoever lifts either limit
 //! updates the assertion here in the same change, so the docs and the code
@@ -177,6 +179,13 @@ async fn a_closed_shadow_root_combobox_reports_no_options() {
 /// A cross-site frame is out of process, and its content is absent from the
 /// tree: no action ID exists for anything inside it. The iframe target does
 /// exist, so this is the tree, not the page.
+///
+/// The premise needs a browser that can move a cross-site frame into another
+/// process. chrome-headless-shell, the browser flashbrowse installs and
+/// ships, has no renderer process separation, so there the child frame stays
+/// in the parent process and this assertion cannot hold. The browser is
+/// named in the skip message, and CI runs the assertion against the full
+/// Chrome.
 #[tokio::test]
 async fn an_out_of_process_iframe_is_absent_from_the_tree() {
     if flashbrowse_cdp::test_support::skip_no_chrome() {
@@ -199,17 +208,40 @@ src=\"{child_url}\"></iframe><p>After</p></body></html>"
         .await
         .expect("open the parent page");
 
-    let targets = target::get_targets(&session.client())
-        .await
-        .expect("Target.getTargets");
-    let out_of_process = targets
-        .target_infos
-        .iter()
-        .any(|info| info.kind == "iframe" && info.url.contains("/child"));
-    assert!(
-        out_of_process,
-        "the child must be an out-of-process frame for this test to mean anything"
-    );
+    // The premise of this test is an out-of-process frame. Its target is
+    // created when the frame is, which can be after the page settled, so
+    // wait for it for a moment before deciding the premise does not hold.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut out_of_process = false;
+    while !out_of_process {
+        let targets = target::get_targets(&session.client())
+            .await
+            .expect("Target.getTargets");
+        out_of_process = targets
+            .target_infos
+            .iter()
+            .any(|info| info.kind == "iframe" && info.url.contains("/child"));
+        if out_of_process || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !out_of_process {
+        // The browser in use cannot put a cross-site frame in another
+        // process, so the premise of this assertion does not hold here.
+        // The managed browser flashbrowse installs is chrome-headless-shell,
+        // which has no renderer process separation at all: there the child
+        // frame stays in the parent process and its content does reach the
+        // tree, which is the case the sibling test covers. The assertion
+        // itself runs against the full Chrome, where the frame is out of
+        // process.
+        flashbrowse_cdp::test_support::skip_environmental(&format!(
+            "the browser in use ({}) cannot put the cross-site child frame in another process, so the out-of-process premise of this assertion does not hold",
+            browser_in_use()
+        ));
+        session.shutdown().await;
+        return;
+    }
 
     assert!(
         tree.contains("Iframe"),
@@ -221,4 +253,16 @@ src=\"{child_url}\"></iframe><p>After</p></body></html>"
     );
 
     session.shutdown().await;
+}
+
+/// Name the browser the session would launch, so a skipped assertion says
+/// which binary could not provide an out-of-process frame.
+fn browser_in_use() -> String {
+    match flashbrowse_cdp::find_chrome(None) {
+        Ok(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        Err(err) => format!("unknown browser: {err}"),
+    }
 }
