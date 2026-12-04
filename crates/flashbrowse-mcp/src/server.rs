@@ -82,6 +82,10 @@ where
         }
         // Lifecycle enforcement (M5): tools/* before initialize is an error.
         if (req.method == "tools/list" || req.method == "tools/call") && !initialized {
+            // JSON-RPC 2.0 §4.1: never reply to a notification.
+            if req.is_notification() {
+                continue;
+            }
             let resp = JsonRpcErrorResponse {
                 jsonrpc: "2.0".to_string(),
                 id: req.id.clone().unwrap_or(Value::Null),

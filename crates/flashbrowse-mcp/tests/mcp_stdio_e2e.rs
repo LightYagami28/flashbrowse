@@ -202,3 +202,40 @@ fn assert_tool_ok(resp: &Value) {
         tool_text(resp)
     );
 }
+
+/// JSON-RPC 2.0 forbids replying to notifications: a `tools/list` notification
+/// sent before `initialize` must produce no output, so the first line read
+/// is the initialize result.
+#[tokio::test]
+async fn test_no_reply_to_notification_before_initialize() {
+    let (server_in, mut client_out) = duplex(64 * 1024);
+    let (server_out, client_in) = duplex(64 * 1024);
+    let mut client_lines = BufReader::new(client_in);
+
+    let server = tokio::spawn(async move {
+        serve(server_in, server_out, SessionConfig::default())
+            .await
+            .expect("serve")
+    });
+
+    client_out
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    client_out
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"x\"}}\n")
+        .await
+        .unwrap();
+    let resp = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e"}} }),
+    )
+    .await;
+    assert_eq!(resp["id"], 1, "first reply must be initialize: {resp}");
+    assert!(resp.get("error").is_none(), "unexpected error: {resp}");
+    assert!(resp.get("result").is_some());
+
+    drop(client_out);
+    server.await.expect("server task");
+}
