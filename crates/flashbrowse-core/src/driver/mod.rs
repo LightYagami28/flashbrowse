@@ -1,14 +1,18 @@
-//! Browser engine seam (Chrome CDP today; Firefox BiDi later).
+//! Browser engine seam (Chrome CDP and Firefox WebDriver BiDi).
 //!
-//! [`CdpDriver`] is the production implementation. A future `BiDiDriver` will
-//! live in the `flashbrowse-bidi` crate and plug in behind the same surface.
+//! [`CdpDriver`] and [`BiDiDriver`] both implement [`BrowserDriver`]. The BiDi
+//! driver lives here in `flashbrowse-core` (it depends on the shared tree and
+//! interceptor code); `flashbrowse-bidi` holds only the transport, launcher and
+//! protocol types.
 //!
-//! The seam covers the **engine-neutral** primitives: navigation state,
-//! in-page evaluation, the accessibility tree and screen capture. The input
-//! and DOM-query primitives (`click`, `fill`, `select`) are still CDP-specific
-//! and go straight to the CDP client - a BiDi driver would have to reimplement
-//! them before a Firefox session can act on a page.
+//! The seam covers the **engine-neutral** primitives: resource policy,
+//! in-page evaluation, the accessibility tree and screen capture. The input and
+//! DOM-query primitives (`click`, `fill`, `select`, `press_key`, uploads) are
+//! implemented per engine in `session/` (`session/actions.rs` for CDP,
+//! `session/bidi/actions.rs` for BiDi) rather than on this trait, because they
+//! resolve action ids through engine-specific node handles.
 
+mod bidi;
 mod cdp;
 
 use std::collections::HashMap;
@@ -20,13 +24,23 @@ use serde_json::Value;
 use crate::resource_policy::ResourcePolicy;
 use crate::CoreError;
 
+pub(crate) use bidi::handle_blocked_request;
+pub(crate) use bidi::BIDI_CLOSED_SHADOW_PRELOAD;
+pub use bidi::{BiDiDriver, BidiInterceptController};
 pub use cdp::CdpDriver;
 
-/// CDP session and parent `<iframe>` owner handle for an out-of-process iframe.
+/// CDP session and parent `<iframe>` owner handle for a child frame.
+///
+/// `out_of_process` records whether the frame has its own CDP session, and it
+/// decides how a coordinate must be interpreted. Measured against Chromium: on
+/// the main session, `DOM.getBoxModel` returns main-frame relative quads for an
+/// element inside an in-process frame, both same-origin and cross-origin, while
+/// an out-of-process frame's own session returns frame-local quads.
 #[derive(Debug, Clone)]
 pub struct FrameSession {
     pub session_id: String,
     pub owner_backend: Option<i64>,
+    pub out_of_process: bool,
 }
 
 /// Engine-neutral browser primitives (one flattened page target).

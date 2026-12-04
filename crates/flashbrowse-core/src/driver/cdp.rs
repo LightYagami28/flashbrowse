@@ -416,14 +416,19 @@ impl CdpDriver {
                 continue;
             }
             let prefix = format!("f{}:", frame.idx.saturating_add(1));
-            if let Some(sid) = frame.oopif_sid {
-                let fs = FrameSession {
-                    session_id: sid,
-                    owner_backend: frame.owner_backend,
-                };
-                for n in &frame.nodes {
-                    node_sessions.insert(format!("{prefix}{}", n.node_id), fs.clone());
-                }
+            // Every child frame is recorded, not only the out-of-process ones.
+            // An in-process cross-origin frame cannot walk its own frame chain
+            // from inside the page, so its owner offset has to come from here.
+            let fs = FrameSession {
+                session_id: frame
+                    .oopif_sid
+                    .clone()
+                    .unwrap_or_else(|| self.session_id.clone()),
+                owner_backend: frame.owner_backend,
+                out_of_process: frame.oopif_sid.is_some(),
+            };
+            for n in &frame.nodes {
+                node_sessions.insert(format!("{prefix}{}", n.node_id), fs.clone());
             }
             splice_frame_nodes(&mut all_nodes, frame.nodes, &prefix, frame.owner_backend);
         }
