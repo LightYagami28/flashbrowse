@@ -34,6 +34,8 @@ pub enum CoreError {
     NoBoxModel(u32),
     #[error("invalid scroll direction: {0}")]
     InvalidScrollDirection(String),
+    #[error("select on action id [{0}] failed: {1}")]
+    SelectFailed(u32, String),
     #[error("navigation failed (browser error page): {0}")]
     NavigationFailed(String),
     #[error("unsupported browser engine: {0}")]
@@ -859,13 +861,12 @@ impl BrowserSession {
             .object
             .object_id
             .ok_or(CoreError::NoBackendId(action_id))?;
-        let needle = serde_json::to_string(text)?;
         let resp = runtime::call_function_on(
             &self.client,
             &self.session_id,
             &object_id,
             "function(want) { if (!this || this.tagName !== 'SELECT') return 'not-a-select'; for (const o of this.options) { if (o.text.trim() === want.trim() || o.value === want) { this.value = o.value; this.dispatchEvent(new Event('change', { bubbles: true })); this.dispatchEvent(new Event('input', { bubbles: true })); return 'ok:' + o.value; } } return 'no-match'; }",
-            vec![serde_json::json!(needle)],
+            vec![serde_json::json!({ "value": text })],
         )
         .await?;
         let outcome = resp
@@ -875,7 +876,7 @@ impl BrowserSession {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
         if !outcome.starts_with("ok:") {
-            tracing::warn!(action_id, text, outcome, "select failed");
+            return Err(CoreError::SelectFailed(action_id, outcome.to_string()));
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         self.rebuild_tree().await
