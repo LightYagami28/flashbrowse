@@ -6,6 +6,12 @@ mod navigation;
 mod session;
 
 #[cfg(test)]
+pub(crate) use session::{
+    capture_restore_failure_message, capture_restore_timeout,
+    set_capture_restore_timeout_ms_for_tests,
+};
+
+#[cfg(test)]
 use files::{is_windows_reserved_stem, resolve_upload_files, storage_state_path};
 #[cfg(test)]
 use navigation::resolve_mcp_url;
@@ -17,9 +23,9 @@ use std::sync::OnceLock;
 use crate::protocol::{McpError, ToolResult};
 use flashbrowse_core::actions::ScrollDirection;
 use flashbrowse_core::{
-    normalize_url, BrowserSession, EmulationOptions, GeolocationOptions, PdfExportOptions,
-    ResourcePolicy, RouteRule, ScreenshotOptions, SessionConfig, ViewportOptions, WaitCondition,
-    SCREENSHOT_PREPARE_MS_DEFAULT, SCREENSHOT_PREPARE_MS_MAX,
+    normalize_url, EmulationOptions, EngineSession, EngineSessionConfig, GeolocationOptions,
+    PdfExportOptions, ResourcePolicy, RouteRule, ScreenshotOptions, SessionConfig, ViewportOptions,
+    WaitCondition, SCREENSHOT_PREPARE_MS_DEFAULT, SCREENSHOT_PREPARE_MS_MAX,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -27,7 +33,7 @@ use tokio::sync::Mutex;
 /// Multi-context session manager sharing one Chromium process across isolated contexts.
 pub struct SessionManager {
     active: String,
-    sessions: HashMap<String, BrowserSession>,
+    sessions: HashMap<String, EngineSession>,
 }
 
 /// Shared session manager across all `tools/call` invocations.
@@ -97,7 +103,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "full_page": {"type": "boolean", "default": false},
                     "action_id": {"type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Optional action_id to clip the PNG to that element's bounding box"},
                     "prepare_lazy_content": {"type": "boolean", "description": "Scroll the page to surface lazy-loaded images", "default": true},
-                    "timeout_ms": {"type": "integer", "minimum": 0, "description": "Readiness polling budget after resource and lazy-content preparation; clamped to 500-60000 ms. Preparation time is additional.", "default": 8000}
+                    "timeout_ms": {"type": "integer", "minimum": 0, "description": "Readiness polling budget after resource and lazy-content preparation; clamped to 500-60000 ms. Preparation time is additional.", "default": 8000},
+                    "marks": {"type": "boolean", "default": false, "description": "Draw a numbered tag on every action ID visible in the capture, and return a text list of the marks. The numbers are the same action IDs browser_act accepts, so a vision model can act by number. Labels are composited after capture and never touch the page."}
                 }
             }
         }),
@@ -440,7 +447,7 @@ fn arg_u32(args: &Value, key: &str) -> Result<u32, McpError> {
 /// different one with no indication.
 fn arg_resource_policy(
     arguments: &Value,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
 ) -> Result<ResourcePolicy, McpError> {
     if let Some(s) = arguments.get("resource_policy").and_then(|v| v.as_str()) {
         return s.parse::<ResourcePolicy>().map_err(McpError::InvalidParams);
@@ -457,13 +464,13 @@ fn arg_resource_policy(
 
 async fn ensure_session<'a>(
     handle: &'a SessionHandle,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
     want_policy: ResourcePolicy,
 ) -> Result<tokio::sync::MutexGuard<'a, SessionManager>, McpError> {
     let mut guard = handle.lock().await;
     if guard
         .as_ref()
-        .is_some_and(|session| !session.client().is_connected())
+        .is_some_and(|session| !session.is_connected())
     {
         guard.shutdown_all().await;
     }
@@ -475,7 +482,7 @@ async fn ensure_session<'a>(
     } else if guard.active == "default" {
         let mut cfg = default_config.clone();
         cfg.resource_policy = want_policy;
-        let fresh = BrowserSession::launch(cfg)
+        let fresh = EngineSession::launch(cfg)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
         guard.sessions.insert("default".to_string(), fresh);
@@ -488,7 +495,7 @@ async fn ensure_session<'a>(
     Ok(guard)
 }
 
-fn require_session(guard: &mut SessionManager) -> Result<&mut BrowserSession, McpError> {
+fn require_session(guard: &mut SessionManager) -> Result<&mut EngineSession, McpError> {
     guard.session_mut_for(None)
 }
 
@@ -502,6 +509,22 @@ pub async fn call_tool(
     handle: &SessionHandle,
     default_config: &SessionConfig,
 ) -> Result<ToolResult, McpError> {
+    call_tool_engine(
+        name,
+        arguments,
+        handle,
+        &EngineSessionConfig::from(default_config.clone()),
+    )
+    .await
+}
+
+/// Execute one tool call with engine-specific launch and attachment settings.
+pub async fn call_tool_engine(
+    name: &str,
+    arguments: &Value,
+    handle: &SessionHandle,
+    default_config: &EngineSessionConfig,
+) -> Result<ToolResult, McpError> {
     flashbrowse_core::async_runtime::run(call_tool_inner(name, arguments, handle, default_config))
         .await
         .map_err(|error| McpError::Internal(error.to_string()))?
@@ -511,7 +534,7 @@ async fn call_tool_inner(
     name: &str,
     arguments: &Value,
     handle: &SessionHandle,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
 ) -> Result<ToolResult, McpError> {
     validate_tool_arguments(name, arguments)?;
     {
@@ -543,6 +566,13 @@ async fn call_tool_inner(
         "browser_contexts" => navigation::call_contexts(arguments, handle, default_config).await,
         "browser_emulate" => navigation::call_emulate(arguments, handle).await,
         "browser_pdf" => files::call_pdf(arguments, handle, default_config).await,
+        // Test-only: a call that never answers, so the outer `tools/call`
+        // deadline can be exercised end to end without a browser.
+        #[cfg(test)]
+        "__hang__" => {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(ToolResult::text("unreachable".to_string()))
+        }
         other => Err(McpError::InvalidParams(format!("unknown tool '{other}'"))),
     };
     // `open` is the only tool that owns a settle; read it back from the
@@ -558,16 +588,23 @@ async fn call_tool_inner(
 }
 
 /// Payload size (chars) and actionable-element count of a tool result.
-fn payload_of(result: &Result<ToolResult, McpError>) -> (usize, usize) {
+fn payload_of(name: &str, result: &Result<ToolResult, McpError>) -> (usize, usize) {
     let Ok(tr) = result else {
         return (0, 0);
     };
+    // A marked screenshot carries a text block whose lines are `[12] button:
+    // "..."`. Those look exactly like action-tree lines to `count_actions`, so
+    // counting them would record a mark listing as a tree.
+    let counts_actions = name != "browser_screenshot";
     let mut chars = 0usize;
     let mut actions = 0usize;
     for item in &tr.content {
         if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
             chars = chars.saturating_add(text.len());
-            actions = actions.saturating_add(flashbrowse_core::observability::count_actions(text));
+            if counts_actions {
+                actions =
+                    actions.saturating_add(flashbrowse_core::observability::count_actions(text));
+            }
         }
     }
     (chars, actions)
@@ -594,7 +631,7 @@ fn record_tool_metric(
                 .map(|a| format!("mcp:{a}"))
                 .unwrap_or_else(|| format!("mcp:{name}"))
         });
-    let (chars, actions) = payload_of(result);
+    let (chars, actions) = payload_of(name, result);
     let (ok, error) = match result {
         Ok(tr) => (tr.is_error != Some(true), None),
         Err(e) => (false, Some(e.to_string())),

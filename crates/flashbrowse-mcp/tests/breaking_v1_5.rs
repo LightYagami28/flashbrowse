@@ -542,6 +542,8 @@ async fn torture_context_churn_x10_isolation_and_error_recovery() {
             tool_text(&iso).contains("|none"),
             "context {cname} saw leaked storage: {iso}"
         );
+        // `close` now verifies the disposal against Target.getBrowserContexts,
+        // so a successful reply means Chrome really dropped the context.
         assert_tool_ok(
             &roundtrip(
                 &mut out,
@@ -549,6 +551,17 @@ async fn torture_context_churn_x10_isolation_and_error_recovery() {
                 serde_json::json!({"jsonrpc":"2.0","id":103 + i * 10,"method":"tools/call","params":{"name":"browser_contexts","arguments":{"action":"close","name":cname}}}),
             )
             .await,
+        );
+        let listed = roundtrip(
+            &mut out,
+            &mut lines,
+            serde_json::json!({"jsonrpc":"2.0","id":104 + i * 10,"method":"tools/call","params":{"name":"browser_contexts","arguments":{"action":"list"}}}),
+        )
+        .await;
+        assert_tool_ok(&listed);
+        assert!(
+            !tool_text(&listed).contains(&cname),
+            "a closed context must not stay in the list: {listed}"
         );
     }
 

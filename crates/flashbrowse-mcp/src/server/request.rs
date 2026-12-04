@@ -5,7 +5,7 @@ pub(super) async fn serve_loop<R, W>(
     mut reader: &mut R,
     mut writer: &mut W,
     handle: &mut tools::SessionHandle,
-    config: &SessionConfig,
+    config: &EngineSessionConfig,
     output_started: &mut bool,
 ) -> Result<(), McpError>
 where
@@ -206,12 +206,18 @@ where
                     let call_handle = Arc::clone(handle);
                     let call_config = config.clone();
                     let result = flashbrowse_core::async_runtime::run(run_isolated_tool_call(
-                        Duration::from_secs(120),
+                        super::recovery::tool_call_timeout(),
                         &name,
                         RecoveryScope::for_tool(&name, &arguments),
                         handle,
                         async move {
-                            tools::call_tool(&call_name, &arguments, &call_handle, &call_config).await
+                            tools::call_tool_engine(
+                                &call_name,
+                                &arguments,
+                                &call_handle,
+                                &call_config,
+                            )
+                            .await
                         },
                     ))
                     .await

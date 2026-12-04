@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! serve_stdio() ──▶ stdin lines ──▶ dispatch (initialize / tools/*)
-//!                                        └──▶ flashbrowse_core::BrowserSession
+//!                                        └──▶ flashbrowse_core::EngineSession
 //! stdout ◀── one JSON-RPC frame per line, pure JSON (never logs)
 //! stderr ◀── tracing (stderr-only subscriber)
 //! ```
@@ -36,8 +36,8 @@ pub mod server;
 pub mod tools;
 
 pub use protocol::{McpError, ToolResult};
-pub use server::{serve, serve_stdio};
-pub use tools::{call_tool, tool_definitions, SessionHandle};
+pub use server::{serve, serve_engine, serve_stdio, serve_stdio_engine};
+pub use tools::{call_tool, call_tool_engine, tool_definitions, SessionHandle};
 
 /// Crate identifier exposed by this library.
 pub const CRATE_NAME: &str = "flashbrowse-mcp";

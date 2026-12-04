@@ -435,3 +435,96 @@ async fn test_mcp_emulate_viewport_tz_geo_permissions_element_clip_and_pdf() {
     server.await.expect("MCP server");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn test_mcp_screenshot_marks_returns_image_and_listing() {
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
+        return;
+    }
+
+    let (server_in, mut client_out) = duplex(64 * 1024);
+    let (server_out, client_in) = duplex(64 * 1024);
+    let mut client_lines = BufReader::new(client_in);
+
+    let server = tokio::spawn(async move {
+        serve(server_in, server_out, SessionConfig::default())
+            .await
+            .expect("serve");
+    });
+
+    let _ = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0.1"}}
+        }),
+    )
+    .await;
+    client_out
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+
+    let page = "data:text/html,<button>Alpha</button><a href='#x'>Beta</a>";
+    let open = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_open","arguments":{"url":page}}}),
+    )
+    .await;
+    assert_tool_ok(&open);
+
+    let plain = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_screenshot","arguments":{"prepare_lazy_content":false}}}),
+    )
+    .await;
+    assert_tool_ok(&plain);
+    assert_eq!(plain["result"]["content"].as_array().map(Vec::len), Some(1));
+
+    let marked = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"browser_screenshot","arguments":{"marks":true,"prepare_lazy_content":false}}}),
+    )
+    .await;
+    assert_tool_ok(&marked);
+    let content = marked["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 2, "a marked capture returns image plus text");
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert_eq!(content[1]["type"], "text");
+    let listing = content[1]["text"].as_str().expect("mark listing");
+    assert!(
+        listing.contains("[1]") && listing.contains("button"),
+        "the listing must name the marked action IDs: {listing}"
+    );
+    let marked_b64 = content[0]["data"].as_str().expect("png base64");
+    let plain_b64 = plain["result"]["content"][0]["data"]
+        .as_str()
+        .expect("png base64");
+    assert_ne!(
+        marked_b64, plain_b64,
+        "the marked capture must differ from the unmarked one"
+    );
+
+    // A wrong type for the new property must be rejected by the schema check.
+    let bad = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"browser_screenshot","arguments":{"marks":"yes"}}}),
+    )
+    .await;
+    assert_eq!(
+        bad["error"]["code"], -32602,
+        "marks must be a boolean: {bad}"
+    );
+
+    drop(client_out);
+    drop(client_lines);
+    server.await.unwrap();
+}

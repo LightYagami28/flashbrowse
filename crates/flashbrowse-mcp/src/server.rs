@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
-use flashbrowse_core::SessionConfig;
+use flashbrowse_core::{EngineSessionConfig, SessionConfig};
 
 use crate::protocol::{
     negotiate, JsonRpcError, JsonRpcErrorResponse, JsonRpcRequest, JsonRpcResult, McpError,
@@ -22,7 +22,7 @@ use crate::protocol::{
 use crate::tools;
 
 mod framing;
-mod recovery;
+pub(crate) mod recovery;
 mod request;
 mod stdio;
 
@@ -32,7 +32,7 @@ use recovery::cleanup_sessions;
 use recovery::{run_isolated_tool_call, RecoveryScope};
 use request::serve_loop;
 
-pub use stdio::serve_stdio;
+pub use stdio::{serve_stdio, serve_stdio_engine};
 
 /// Generic serve loop over any `AsyncRead` stdin / `AsyncWrite` stdout.
 ///
@@ -43,6 +43,24 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    serve_engine(reader, writer, config.into()).await
+}
+
+/// Generic serve loop using engine-specific options such as Firefox attach settings.
+pub async fn serve_engine<R, W>(
+    reader: R,
+    writer: W,
+    config: EngineSessionConfig,
+) -> Result<(), McpError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    // Fail at startup rather than on the first `browser_open`: a conflicting
+    // engine/attach combination is a configuration error, not a tool error.
+    config
+        .validate_engine()
+        .map_err(|error| McpError::InvalidParams(error.to_string()))?;
     let reader = flashbrowse_core::async_runtime::PanicSafeIo::new(reader);
     let writer = flashbrowse_core::async_runtime::PanicSafeIo::new(writer);
     flashbrowse_core::async_runtime::run(serve_inner(reader, writer, config))
@@ -53,7 +71,7 @@ where
 async fn serve_inner<R, W>(
     reader: flashbrowse_core::async_runtime::PanicSafeIo<R>,
     writer: flashbrowse_core::async_runtime::PanicSafeIo<W>,
-    config: SessionConfig,
+    config: EngineSessionConfig,
 ) -> Result<(), McpError>
 where
     R: tokio::io::AsyncRead + Unpin,

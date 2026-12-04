@@ -30,7 +30,12 @@ pub(super) fn install_stderr_panic_hook() {
 /// Entry point wiring real stdin/stdout + stderr-only logging.
 ///
 /// Call this from the `flashbrowse mcp` CLI command.
-pub async fn serve_stdio(config: SessionConfig) -> Result<(), McpError> {
+pub async fn serve_stdio(config: flashbrowse_core::SessionConfig) -> Result<(), McpError> {
+    serve_stdio_engine(config.into()).await
+}
+
+/// Engine-aware stdio entry point for the flashbrowse CLI.
+pub async fn serve_stdio_engine(config: EngineSessionConfig) -> Result<(), McpError> {
     install_stderr_panic_hook();
     tracing_subscriber::fmt()
         .log_internal_errors(false)
@@ -43,8 +48,12 @@ pub async fn serve_stdio(config: SessionConfig) -> Result<(), McpError> {
         .map_err(|error| McpError::Internal(error.to_string()))?
 }
 
-async fn serve_stdio_inner(config: SessionConfig) -> Result<(), McpError> {
-    let server = tokio::spawn(serve(tokio::io::stdin(), tokio::io::stdout(), config));
+async fn serve_stdio_inner(config: EngineSessionConfig) -> Result<(), McpError> {
+    let server = tokio::spawn(super::serve_engine(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        config,
+    ));
     let _abort_on_drop = AbortOnDrop(server.abort_handle());
     match server.await {
         Ok(result) => result,

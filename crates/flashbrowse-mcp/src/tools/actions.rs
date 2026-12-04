@@ -44,7 +44,7 @@ pub(super) async fn call_fill_form(
 pub(super) async fn call_act(
     arguments: &Value,
     handle: &SessionHandle,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
 ) -> Result<ToolResult, McpError> {
     let action = arg_string(arguments, "action")?;
     let action_id_opt = if arguments.get("action_id").is_some() {
@@ -249,6 +249,7 @@ pub(super) async fn call_screenshot(
     } else {
         None
     };
+    let marks = arg_bool(arguments, "marks");
     let opts = ScreenshotOptions {
         full_page: arg_bool(arguments, "full_page"),
         prepare_lazy_content: arguments
@@ -257,12 +258,34 @@ pub(super) async fn call_screenshot(
             .unwrap_or(true),
         timeout_ms: arg_u64(arguments, "timeout_ms", SCREENSHOT_PREPARE_MS_DEFAULT),
         action_id,
+        marks,
     };
     let guard = handle.lock().await;
     match guard.as_ref() {
         None => Ok(ToolResult::error(
             "no browser session: call browser_open first".to_string(),
         )),
+        Some(s) if marks => match s.screenshot_marked(opts).await {
+            Ok(marked) => {
+                let mut listing = if marked.marks.is_empty() {
+                    "No action IDs intersect this capture.".to_string()
+                } else {
+                    format!(
+                        "{} marked action IDs (the numbers are the action_id values browser_act accepts):\n{}",
+                        marked.marks.len(),
+                        flashbrowse_core::marks::describe(&marked.marks)
+                    )
+                };
+                if marked.omitted > 0 {
+                    listing.push_str(&format!(
+                        "\n{} further action IDs were not marked: the page has more than {} actionable elements.",
+                        marked.omitted, flashbrowse_core::marks::MAX_MARK_BOXES
+                    ));
+                }
+                Ok(ToolResult::image_with_text(marked.png_base64, listing))
+            }
+            Err(e) => Ok(ToolResult::error(e.to_string())),
+        },
         Some(s) => match s.screenshot(opts).await {
             Ok(data) => Ok(ToolResult::image(data)),
             Err(e) => Ok(ToolResult::error(e.to_string())),

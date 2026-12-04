@@ -111,6 +111,24 @@ impl ToolResult {
             is_error: None,
         }
     }
+
+    /// An image plus a text block describing it.
+    ///
+    /// Used by set-of-marks captures, where the picture carries numbered tags
+    /// and the text block says what each number is.
+    pub fn image_with_text(data: String, text: String) -> Self {
+        Self {
+            content: vec![
+                serde_json::json!({
+                    "type": "image",
+                    "data": data,
+                    "mimeType": "image/png"
+                }),
+                serde_json::json!({"type": "text", "text": text}),
+            ],
+            is_error: None,
+        }
+    }
 }
 
 /// MCP error type for transport/dispatch failures.

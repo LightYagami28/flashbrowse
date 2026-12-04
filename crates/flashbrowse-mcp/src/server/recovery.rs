@@ -29,7 +29,7 @@ impl RecoveryScope {
     ) -> &'static str {
         if !matches!(self, Self::ResetSessions) {
             if let Ok(mut sessions) = handle.try_lock() {
-                if sessions.as_ref().is_none_or(|s| s.client().is_connected()) {
+                if sessions.as_ref().is_none_or(|s| s.is_connected()) {
                     if matches!(self, Self::RefreshActiveTree | Self::Capture) {
                         if let Some(session) = sessions.as_mut() {
                             session.invalidate_tree();
@@ -66,6 +66,30 @@ async fn recover_interrupted_call(
         };
     }
     scope.recover(handle, reason).to_string()
+}
+
+/// Outer `tools/call` budget: the documented 120 s unless a test overrides it.
+///
+/// The override is a plain atomic rather than an environment variable because
+/// an env var would be just as process-wide, would need a read path on every
+/// call anyway, and could not be cleared by a `Drop` guard. A `#[cfg(test)]`
+/// setter keeps the shipped value a compile-time constant. Production builds
+/// never set it, so the default is what ships.
+static TOOL_CALL_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn tool_call_timeout() -> Duration {
+    let millis = TOOL_CALL_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if millis == 0 {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_millis(millis)
+    }
+}
+
+/// Test-only override for [`tool_call_timeout`]. `0` restores the default.
+#[cfg(test)]
+pub(super) fn set_tool_call_timeout_ms_for_tests(millis: u64) {
+    TOOL_CALL_TIMEOUT_MS.store(millis, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Recover only after the failed task has stopped accessing the manager.

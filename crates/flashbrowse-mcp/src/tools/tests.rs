@@ -170,3 +170,30 @@ fn upload_paths_are_confined_to_the_configured_root() {
     assert!(resolve_upload_files(&config, &[Value::String("../outside.txt".into())]).is_err());
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A marked screenshot's text block lists marks as `[12] button: "..."`, which
+/// is exactly the shape `count_actions` counts as tree lines. The metrics trail
+/// must not record a mark listing as an action tree.
+#[test]
+fn a_marks_listing_is_not_counted_as_an_action_tree() {
+    let listing = "[1] button: \"Alpha\"\n[2] link: \"Beta\"";
+    let marked = Ok(ToolResult::image_with_text(
+        "cG5n".to_string(),
+        listing.to_string(),
+    ));
+    let (chars, actions) = payload_of("browser_screenshot", &marked);
+    assert_eq!(chars, listing.len(), "the text is still measured");
+    assert_eq!(
+        actions, 0,
+        "a mark listing must not be counted as an action tree"
+    );
+
+    // The same text coming back from a tool that really does return a tree
+    // must still be counted, or the fix would have silenced real data.
+    let tree = Ok(ToolResult::text(listing.to_string()));
+    let (_, tree_actions) = payload_of("browser_snapshot", &tree);
+    assert!(
+        tree_actions > 0,
+        "a real action tree must still be counted: {tree_actions}"
+    );
+}

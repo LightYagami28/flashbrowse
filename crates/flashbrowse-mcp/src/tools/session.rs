@@ -1,5 +1,5 @@
 use super::SessionManager;
-use flashbrowse_core::BrowserSession;
+use flashbrowse_core::EngineSession;
 
 use crate::protocol::McpError;
 use std::collections::HashMap;
@@ -16,11 +16,11 @@ impl SessionManager {
         &self.active
     }
 
-    pub fn as_ref(&self) -> Option<&BrowserSession> {
+    pub fn as_ref(&self) -> Option<&EngineSession> {
         self.sessions.get(&self.active)
     }
 
-    pub fn as_mut(&mut self) -> Option<&mut BrowserSession> {
+    pub fn as_mut(&mut self) -> Option<&mut EngineSession> {
         self.sessions.get_mut(&self.active)
     }
 
@@ -31,7 +31,7 @@ impl SessionManager {
     pub fn session_mut_for(
         &mut self,
         context: Option<&str>,
-    ) -> Result<&mut BrowserSession, McpError> {
+    ) -> Result<&mut EngineSession, McpError> {
         let name = context.unwrap_or(&self.active).to_string();
         self.sessions.get_mut(&name).ok_or_else(|| {
             if name == "default" {
@@ -72,7 +72,7 @@ impl SessionManager {
         let active = self.active.clone();
         let result = match self.sessions.get(&active) {
             Some(session) => match tokio::time::timeout(
-                std::time::Duration::from_secs(16),
+                capture_restore_timeout(),
                 session.wait_for_capture_restoration(),
             )
             .await
@@ -95,20 +95,16 @@ impl SessionManager {
                     }
                     shutdown_session(active.clone(), session).await;
                 }
-                return Err(format!(
-                    "capture policy restoration failed in context '{active}'; that context was closed and sibling contexts were preserved: {error}"
-                ));
+                return Err(capture_restore_failure_message(&active, true, &error));
             }
             self.shutdown_all().await;
-            return Err(format!(
-                "capture policy restoration failed in the shared browser; all contexts were reset: {error}"
-            ));
+            return Err(capture_restore_failure_message(&active, false, &error));
         }
         Ok(())
     }
 }
 
-async fn shutdown_session(name: String, session: BrowserSession) {
+async fn shutdown_session(name: String, session: EngineSession) {
     match flashbrowse_core::async_runtime::run(tokio::time::timeout(
         std::time::Duration::from_secs(5),
         session.shutdown(),
@@ -128,5 +124,45 @@ async fn shutdown_session(name: String, session: BrowserSession) {
 impl Default for SessionManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// How long a tool call waits for a cancelled capture to restore the policy:
+/// the documented 16 s unless a test overrides it.
+static CAPTURE_RESTORE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn capture_restore_timeout() -> std::time::Duration {
+    let millis = CAPTURE_RESTORE_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if millis == 0 {
+        std::time::Duration::from_secs(16)
+    } else {
+        std::time::Duration::from_millis(millis)
+    }
+}
+
+/// Test-only override for [`capture_restore_timeout`]. `0` restores the default.
+#[cfg(test)]
+pub(crate) fn set_capture_restore_timeout_ms_for_tests(millis: u64) {
+    CAPTURE_RESTORE_TIMEOUT_MS.store(millis, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What the caller is told when a capture restoration cannot be completed.
+///
+/// An isolated context can be retired on its own; the default session owns the
+/// shared browser connection, so every context has to be reset with it.
+pub(crate) fn capture_restore_failure_message(
+    active: &str,
+    can_preserve_siblings: bool,
+    error: &str,
+) -> String {
+    if can_preserve_siblings {
+        format!(
+            "capture policy restoration failed in context '{active}'; that context was closed and sibling contexts were preserved: {error}"
+        )
+    } else {
+        format!(
+            "capture policy restoration failed in the shared browser; all contexts were reset: {error}"
+        )
     }
 }

@@ -234,7 +234,7 @@ pub(super) async fn call_route(
 pub(super) async fn call_contexts(
     arguments: &Value,
     handle: &SessionHandle,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
 ) -> Result<ToolResult, McpError> {
     let action = arg_opt_string(arguments, "action").unwrap_or_else(|| "list".to_string());
     match action.as_str() {
@@ -271,7 +271,7 @@ pub(super) async fn call_contexts(
                 )));
             }
             if !guard.sessions.contains_key("default") {
-                let fresh = BrowserSession::launch(default_config.clone())
+                let fresh = EngineSession::launch(default_config.clone())
                     .await
                     .map_err(|e| McpError::Internal(e.to_string()))?;
                 guard.sessions.insert("default".to_string(), fresh);
@@ -501,7 +501,7 @@ pub(super) fn resolve_mcp_url(raw: &str) -> Result<String, McpError> {
 pub(super) async fn call_open(
     arguments: &Value,
     handle: &SessionHandle,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
 ) -> Result<ToolResult, McpError> {
     let raw = arg_string(arguments, "url")?;
     let url = resolve_mcp_url(&raw)?;
@@ -528,10 +528,10 @@ pub(super) async fn call_open(
 }
 
 pub(super) async fn focus_new_popup(
-    session: &mut BrowserSession,
+    session: &mut EngineSession,
     opener: &str,
     existing: &std::collections::HashSet<String>,
-    config: &SessionConfig,
+    config: &EngineSessionConfig,
 ) -> Result<Option<String>, flashbrowse_core::CoreError> {
     if let Some(tab) = session.take_popup_for(opener, existing) {
         if let Ok(tree) = session.select_tab(&tab.target_id, config).await {
@@ -553,7 +553,7 @@ pub(super) async fn focus_new_popup(
 pub(super) async fn call_tabs(
     arguments: &Value,
     handle: &SessionHandle,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
 ) -> Result<ToolResult, McpError> {
     let action = arg_string(arguments, "action")?;
     let mut guard = handle.lock().await;

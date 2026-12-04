@@ -560,9 +560,23 @@ async fn interrupted_page_calls_preserve_isolated_storage() {
 
     let mut manager = handle.lock().await;
     let default = manager.as_ref().unwrap();
-    assert!(target::close_target(&default.client(), default.target_id())
+    // Every interrupted call above must have left exactly one isolated context
+    // behind: the one this test created. A panic or timeout that created a
+    // context and then lost track of it would show up here.
+    let listed = target::get_browser_contexts(&default.client().expect("cdp client"))
         .await
-        .unwrap());
+        .expect("Target.getBrowserContexts")
+        .browser_context_ids;
+    assert_eq!(
+        listed,
+        vec![isolated_context_id.clone()],
+        "interrupted calls must not leak isolated contexts: {listed:?}"
+    );
+    assert!(
+        target::close_target(&default.client().expect("cdp client"), default.target_id())
+            .await
+            .unwrap()
+    );
     if let Ok(tabs) = default.list_tabs().await {
         assert!(
             tabs.iter()
@@ -571,5 +585,208 @@ async fn interrupted_page_calls_preserve_isolated_storage() {
         );
     }
     manager.shutdown_all().await;
+    // After the manager is torn down, Chrome must report no isolated context.
+    if let Some(session) = manager.as_ref() {
+        let after = target::get_browser_contexts(&session.client().expect("cdp client"))
+            .await
+            .expect("Target.getBrowserContexts")
+            .browser_context_ids;
+        assert!(
+            after.is_empty(),
+            "shutdown_all must dispose every isolated context: {after:?}"
+        );
+    }
     http.abort();
+}
+
+/// The timeout overrides are process-wide, so the tests that set them take a
+/// lock instead of racing each other. The lock is async because the end-to-end
+/// deadline test holds it across awaits.
+static OVERRIDE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// An override that always clears itself.
+///
+/// The overrides are process-wide, so an assertion that fails between setting
+/// and clearing one would leave every later test in this binary running against
+/// a 250 ms tool deadline. Resetting in `Drop` makes that impossible.
+struct ToolCallTimeoutOverride;
+
+impl ToolCallTimeoutOverride {
+    fn set(ms: u64) -> Self {
+        super::recovery::set_tool_call_timeout_ms_for_tests(ms);
+        Self
+    }
+}
+
+impl Drop for ToolCallTimeoutOverride {
+    fn drop(&mut self) {
+        super::recovery::set_tool_call_timeout_ms_for_tests(0);
+    }
+}
+
+/// The capture-restore counterpart of [`ToolCallTimeoutOverride`].
+struct CaptureRestoreTimeoutOverride;
+
+impl CaptureRestoreTimeoutOverride {
+    fn set(ms: u64) -> Self {
+        tools::set_capture_restore_timeout_ms_for_tests(ms);
+        Self
+    }
+}
+
+impl Drop for CaptureRestoreTimeoutOverride {
+    fn drop(&mut self) {
+        tools::set_capture_restore_timeout_ms_for_tests(0);
+    }
+}
+
+#[tokio::test]
+async fn tool_call_timeout_defaults_to_120_seconds_and_honors_the_override() {
+    let _guard = OVERRIDE_LOCK.lock().await;
+    let _cleared = ToolCallTimeoutOverride::set(0);
+    assert_eq!(
+        super::recovery::tool_call_timeout(),
+        Duration::from_secs(120),
+        "the documented default must not drift"
+    );
+    {
+        let _override = ToolCallTimeoutOverride::set(250);
+        assert_eq!(
+            super::recovery::tool_call_timeout(),
+            Duration::from_millis(250)
+        );
+    }
+    assert_eq!(
+        super::recovery::tool_call_timeout(),
+        Duration::from_secs(120),
+        "dropping the override must restore the default"
+    );
+}
+
+#[tokio::test]
+async fn capture_restore_timeout_defaults_to_16_seconds_and_honors_the_override() {
+    let _guard = OVERRIDE_LOCK.lock().await;
+    let _cleared = CaptureRestoreTimeoutOverride::set(0);
+    assert_eq!(
+        tools::capture_restore_timeout(),
+        Duration::from_secs(16),
+        "the documented default must not drift"
+    );
+    {
+        let _override = CaptureRestoreTimeoutOverride::set(40);
+        assert_eq!(tools::capture_restore_timeout(), Duration::from_millis(40));
+    }
+    assert_eq!(tools::capture_restore_timeout(), Duration::from_secs(16));
+}
+
+#[tokio::test]
+async fn a_panicking_test_cannot_leak_a_shortened_deadline() {
+    let _guard = OVERRIDE_LOCK.lock().await;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _override = ToolCallTimeoutOverride::set(250);
+        panic!("simulated assertion failure between setting and clearing");
+    }));
+    assert!(outcome.is_err(), "the closure must have panicked");
+    assert_eq!(
+        super::recovery::tool_call_timeout(),
+        Duration::from_secs(120),
+        "Drop must clear the override even when the test panics"
+    );
+}
+
+#[test]
+fn capture_restore_failure_messages_name_the_scope() {
+    let isolated = tools::capture_restore_failure_message("isolated", true, "boom");
+    assert_eq!(
+        isolated,
+        "capture policy restoration failed in context 'isolated'; that context was closed and sibling contexts were preserved: boom"
+    );
+    let shared = tools::capture_restore_failure_message("default", false, "boom");
+    assert_eq!(
+        shared,
+        "capture policy restoration failed in the shared browser; all contexts were reset: boom"
+    );
+}
+
+/// A tool call that never answers must hit the outer deadline, report the
+/// recovery it performed, and leave the connection usable.
+#[tokio::test]
+async fn a_hanging_tool_call_hits_the_outer_deadline_and_the_connection_survives() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    async fn roundtrip(
+        out: &mut tokio::io::DuplexStream,
+        lines: &mut BufReader<tokio::io::DuplexStream>,
+        frame: Value,
+    ) -> Value {
+        let line = format!("{frame}\n");
+        out.write_all(line.as_bytes()).await.expect("write");
+        let mut response = String::new();
+        lines.read_line(&mut response).await.expect("read response");
+        serde_json::from_str::<Value>(&response).expect("json response")
+    }
+
+    let (mut client_out, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+    let mut client_lines = BufReader::new(client_in);
+    let server = tokio::spawn(async move {
+        serve(server_in, server_out, SessionConfig::default())
+            .await
+            .expect("serve");
+    });
+
+    let _ = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0.1"}}
+        }),
+    )
+    .await;
+    client_out
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .expect("write notification");
+
+    let timed_out = {
+        let _guard = OVERRIDE_LOCK.lock().await;
+        let _override = ToolCallTimeoutOverride::set(150);
+        roundtrip(
+            &mut client_out,
+            &mut client_lines,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "__hang__", "arguments": {}}
+            }),
+        )
+        .await
+    };
+    assert_eq!(
+        timed_out["error"]["code"], -32603,
+        "a timed-out call must be an internal error: {timed_out}"
+    );
+    let message = timed_out["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        message.contains("tools/call timed out"),
+        "the error must name the deadline: {message}"
+    );
+
+    let ping = roundtrip(
+        &mut client_out,
+        &mut client_lines,
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+    )
+    .await;
+    assert!(
+        ping.get("result").is_some(),
+        "the connection must survive a timed-out call: {ping}"
+    );
+
+    drop(client_out);
+    drop(client_lines);
+    server.await.expect("server task");
 }

@@ -69,7 +69,7 @@ pub(super) fn is_windows_reserved_stem(name: &str) -> bool {
 pub(super) async fn call_pdf(
     arguments: &Value,
     handle: &SessionHandle,
-    default_config: &SessionConfig,
+    default_config: &EngineSessionConfig,
 ) -> Result<ToolResult, McpError> {
     let name = arg_string(arguments, "name")?;
     if name.is_empty()
@@ -166,7 +166,7 @@ pub(super) async fn call_pdf(
 }
 
 pub(super) fn storage_state_path(
-    config: &SessionConfig,
+    config: &flashbrowse_core::SessionConfig,
     name: &str,
 ) -> Result<std::path::PathBuf, McpError> {
     if name.is_empty()
@@ -203,7 +203,9 @@ pub(super) fn storage_state_path(
     Ok(path)
 }
 
-pub(super) fn mcp_file_root(config: &SessionConfig) -> Result<std::path::PathBuf, McpError> {
+pub(super) fn mcp_file_root(
+    config: &flashbrowse_core::SessionConfig,
+) -> Result<std::path::PathBuf, McpError> {
     let root = config
         .mcp_file_root
         .clone()
@@ -213,7 +215,7 @@ pub(super) fn mcp_file_root(config: &SessionConfig) -> Result<std::path::PathBuf
 }
 
 pub(super) fn resolve_upload_files(
-    config: &SessionConfig,
+    config: &flashbrowse_core::SessionConfig,
     values: &[Value],
 ) -> Result<Vec<std::path::PathBuf>, McpError> {
     if values.is_empty() || values.len() > 20 {
@@ -250,7 +252,7 @@ pub(super) fn resolve_upload_files(
 pub(super) async fn call_storage_state(
     arguments: &Value,
     handle: &SessionHandle,
-    config: &SessionConfig,
+    config: &EngineSessionConfig,
 ) -> Result<ToolResult, McpError> {
     let action = arg_string(arguments, "action")?;
     let name = arg_string(arguments, "name")?;
@@ -294,7 +296,7 @@ pub(super) async fn call_storage_state(
 pub(super) async fn call_upload(
     arguments: &Value,
     handle: &SessionHandle,
-    config: &SessionConfig,
+    config: &EngineSessionConfig,
 ) -> Result<ToolResult, McpError> {
     let action_id = arg_u32(arguments, "action_id")?;
     let values = arguments
