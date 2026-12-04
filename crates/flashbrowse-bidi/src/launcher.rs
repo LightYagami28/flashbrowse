@@ -539,6 +539,25 @@ pub fn parse_bidi_ws_url(line: &str) -> Option<String> {
     }
 }
 
+/// Builder for the managed Firefox profile directory.
+///
+/// `DirBuilder::mode` exists only on unix, and it is the only call that needs
+/// a mutable builder (`DirBuilder::create` takes `&self`). The `mut` binding
+/// therefore has to stay unix-only: on Windows a `let mut` here is an
+/// `unused_mut` and fails the workspace clippy gate under `-D warnings`.
+#[cfg(unix)]
+fn profile_dir_builder() -> std::fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+#[cfg(not(unix))]
+fn profile_dir_builder() -> std::fs::DirBuilder {
+    std::fs::DirBuilder::new()
+}
+
 fn fresh_user_data_dir() -> std::io::Result<PathBuf> {
     let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut hasher = DefaultHasher::new();
@@ -568,12 +587,7 @@ fn fresh_user_data_dir() -> std::io::Result<PathBuf> {
         // planted in that window is therefore stepped around instead of
         // adopted, and the `set_permissions` below only ever touches a
         // directory this process created.
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        let builder = profile_dir_builder();
         match builder.create(&dir) {
             Ok(()) => {
                 #[cfg(unix)]
@@ -590,12 +604,7 @@ fn fresh_user_data_dir() -> std::io::Result<PathBuf> {
     // Every candidate collided. Create the base name without adopting a path we
     // did not make: `create` (not `create_dir_all`) fails when it already
     // exists, and the mode is applied the same way as above.
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    let builder = profile_dir_builder();
     builder.create(&base).map_err(|error| {
         std::io::Error::other(format!(
             "could not create a Firefox profile directory at {}: {error}",
@@ -684,7 +693,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use super::{find_firefox, parse_bidi_ws_url, prepare_profile_prefs, FirefoxLaunchOptions};
+    use super::{find_firefox, parse_bidi_ws_url, prepare_profile_prefs};
+    // Only the unix-gated tests below build launch options.
+    #[cfg(unix)]
+    use super::FirefoxLaunchOptions;
 
     fn test_dir(name: &str) -> PathBuf {
         let seq = super::PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);

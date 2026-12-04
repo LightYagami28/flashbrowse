@@ -14,7 +14,10 @@
 
 use std::time::Duration;
 
-use flashbrowse_cdp::{protocol::target, CdpClient, CdpError, LaunchOptions};
+use flashbrowse_cdp::{CdpClient, CdpError};
+// Only the unix-gated browser-kill test below launches a browser.
+#[cfg(unix)]
+use flashbrowse_cdp::{protocol::target, LaunchOptions};
 
 /// A call that is never answered must time out rather than hang.
 ///
