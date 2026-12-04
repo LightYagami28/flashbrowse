@@ -105,23 +105,22 @@ pub async fn run(json_output: bool) -> bool {
     });
 
     // --- disk space ------------------------------------------------------
-    let tmp = std::env::temp_dir();
-    let tmp_free = fs_free_mb(&tmp);
-    checks.push(match tmp_free {
+    let cache_free = fs_free_mb(&cache);
+    checks.push(match cache_free {
         Some(free) if free < 200 => Check {
-            name: "temp-space",
+            name: "disk-space",
             ok: false,
             level: "fail",
-            detail: format!("only {free} MB free in {}", tmp.display()),
+            detail: format!("only {free} MB free in {}", cache.display()),
         },
         Some(free) => Check {
-            name: "temp-space",
+            name: "disk-space",
             ok: true,
             level: "ok",
-            detail: format!("{free} MB free in {}", tmp.display()),
+            detail: format!("{free} MB free in {}", cache.display()),
         },
         None => Check {
-            name: "temp-space",
+            name: "disk-space",
             ok: true,
             level: "warn",
             detail: "unknown".to_string(),
