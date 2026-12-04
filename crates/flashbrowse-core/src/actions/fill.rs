@@ -35,9 +35,21 @@ pub fn backspace_event() -> DispatchKeyEventParams {
     }
 }
 
+/// `Escape` key-down event, used to dismiss a popup a failed attempt left open.
+pub fn escape_event() -> DispatchKeyEventParams {
+    DispatchKeyEventParams {
+        type_: "keyDown".to_string(),
+        key: "Escape".to_string(),
+        code: Some("Escape".to_string()),
+        modifiers: None,
+        windows_virtual_key_code: Some(27),
+        native_virtual_key_code: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{backspace_event, select_all_event, MODIFIER_CTRL};
+    use super::{backspace_event, escape_event, select_all_event, MODIFIER_CTRL};
 
     #[test]
     fn select_all_has_correct_modifier() {
@@ -53,5 +65,14 @@ mod tests {
     #[test]
     fn backspace_vk() {
         assert_eq!(backspace_event().windows_virtual_key_code, Some(8));
+    }
+
+    #[test]
+    fn escape_vk() {
+        let ev = escape_event();
+        assert_eq!(ev.key, "Escape");
+        assert_eq!(ev.code.as_deref(), Some("Escape"));
+        assert_eq!(ev.windows_virtual_key_code, Some(27));
+        assert_eq!(ev.modifiers, None);
     }
 }

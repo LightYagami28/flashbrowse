@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+flashbrowse-bidi = { path = "../flashbrowse-bidi" }
 flashbrowse-cdp = { path = "../flashbrowse-cdp" }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -15,9 +16,16 @@ dashmap = { workspace = true }
 futures-util = { workspace = true }
 async-trait = { workspace = true }
 url = { workspace = true }
+png = { workspace = true }
 
 [dev-dependencies]
 flashbrowse-mcp = { path = "../flashbrowse-mcp" }
+# The `test-support` feature rides on the dev-dependency edge only, so
+# `cargo build --release` never enables it.
+flashbrowse-cdp = { path = "../flashbrowse-cdp", features = ["test-support"] }
+# Browser-backed tests must never write downloads into the user's real
+# `~/.cache/flashbrowse/files`; each test gets its own auto-cleaned root.
+tempfile = "3.27"
 
 [lints]
 workspace = true

@@ -1,0 +1,12 @@
+{
+  "id": "popup-tabs-roundtrip",
+  "fixture": "popup.html",
+  "goal": "Click \"Open code popup\" to open the child tab, read the verification token shown there, switch back to the parent tab using the tabs tool, enter that token into Popup code, and click Verify code.",
+  "success": [
+    {
+      "kind": "evaluate",
+      "expression": "document.getElementById('verify-out').textContent === 'verified:TAB-TOKEN-91'"
+    }
+  ],
+  "max_turns": 10
+}

@@ -10,12 +10,20 @@
 
     <div id="host"></div>
 
+    <p id="mirror"></p>
+
     <p>Light DOM paragraph after the host.</p>
 
     <script>
       const root = document.getElementById("host").attachShadow({ mode: "open" });
       root.innerHTML =
-        "<p>Shadow paragraph text.</p><button>Shadow button</button>";
+        "<p>Shadow paragraph text.</p><button id=\"shadow-button\">Shadow button</button>";
+      // Report the click into the light DOM so an external evaluator can
+      // observe the effect without piercing the shadow root. The nested
+      // content stays inside the shadow tree; only the outcome is mirrored.
+      root.getElementById("shadow-button").addEventListener("click", () => {
+        document.getElementById("mirror").textContent = "shadow-clicked";
+      });
     </script>
   </body>
 </html>

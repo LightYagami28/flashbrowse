@@ -1,6 +1,15 @@
 //! End-to-end MCP JSON-RPC validation over duplex pipes.
-//! Drives `serve()` in-process (no binary needed until Phase 4 CLI wiring).
+//! Drives `serve()` over in-memory I/O without spawning the CLI binary.
 //! Requires system Chromium - skipped when absent.
+
+#[path = "mcp_stdio_e2e/actions.rs"]
+mod actions;
+#[path = "mcp_stdio_e2e/basic.rs"]
+mod basic;
+#[path = "mcp_stdio_e2e/network.rs"]
+mod network;
+#[path = "mcp_stdio_e2e/state.rs"]
+mod state;
 
 use flashbrowse_core::SessionConfig;
 use flashbrowse_mcp::server::serve;
@@ -28,154 +37,58 @@ where
     v
 }
 
-#[tokio::test]
-async fn test_mcp_stdio_e2e() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
-        return;
-    }
+/// Spawn a Windows-safe test HTTP server that drains full request headers,
+/// handles concurrent preconnect sockets per thread, and performs a graceful write shutdown.
+fn spawn_raw_http<F>(handler: F) -> u16
+where
+    F: Fn(&str, &str) -> (&'static str, &'static str, String) + Send + Sync + 'static,
+{
+    use std::io::{BufRead, BufReader as StdBufReader, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    let (server_in, mut client_out) = duplex(64 * 1024);
-    let (server_out, client_in) = duplex(64 * 1024);
-    let mut client_lines = BufReader::new(client_in);
-
-    let server = tokio::spawn(async move {
-        serve(server_in, server_out, SessionConfig::default())
-            .await
-            .expect("serve")
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handler = Arc::clone(&handler);
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut head = String::new();
+                if let Ok(cloned) = stream.try_clone() {
+                    let mut reader = StdBufReader::new(cloned);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                        line.clear();
+                    }
+                }
+                if head.is_empty() {
+                    return;
+                }
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = handler(path, &head);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            });
+        }
     });
-
-    // initialize
-    let resp = roundtrip(
-        &mut client_out,
-        &mut client_lines,
-        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e"}} }),
-    )
-    .await;
-    assert!(resp.get("error").is_none(), "init error: {resp}");
-    let result = resp.get("result").expect("init result");
-    assert!(
-        result
-            .get("protocolVersion")
-            .and_then(|v| v.as_str())
-            .is_some(),
-        "missing protocolVersion: {result}"
-    );
-    assert_eq!(
-        result
-            .get("serverInfo")
-            .and_then(|s| s.get("name"))
-            .and_then(|v| v.as_str()),
-        Some("flashbrowse")
-    );
-
-    // tools/list
-    let resp = roundtrip(
-        &mut client_out,
-        &mut client_lines,
-        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-    )
-    .await;
-    let tools = resp
-        .get("result")
-        .and_then(|r| r.get("tools"))
-        .and_then(|t| t.as_array())
-        .expect("tools list");
-    assert_eq!(tools.len(), 5);
-    let names: Vec<String> = tools
-        .iter()
-        .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
-        .collect();
-    for want in [
-        "browser_open",
-        "browser_act",
-        "browser_extract_markdown",
-        "browser_evaluate",
-        "browser_screenshot",
-    ] {
-        assert!(names.contains(&want.to_string()), "missing tool {want}");
-    }
-
-    // browser_open → numbered tree contains [1] Button: "Submit"
-    let url = "data:text/html,<html><body><button>Submit</button></body></html>";
-    let resp = roundtrip(
-        &mut client_out,
-        &mut client_lines,
-        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_open", "arguments": {"url": url}}}),
-    )
-    .await;
-    let content = tool_text(&resp);
-    assert!(
-        content.contains("[1] Button: \"Submit\""),
-        "browser_open tree missing [1] Button: {content}"
-    );
-
-    // browser_act click [1] → success
-    let resp = roundtrip(
-        &mut client_out,
-        &mut client_lines,
-        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser_act", "arguments": {"action_id": 1, "action": "click"}}}),
-    )
-    .await;
-    assert_tool_ok(&resp);
-
-    // browser_act hover + scroll + press_key should also succeed (no error).
-    for (id, action, value) in [
-        (5, "hover", serde_json::json!(null)),
-        (6, "scroll", serde_json::json!("down")),
-        (7, "press_key", serde_json::json!("Enter")),
-    ] {
-        let args = serde_json::json!({"action_id": 1, "action": action, "value": value});
-        let resp = roundtrip(
-            &mut client_out,
-            &mut client_lines,
-            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "browser_act", "arguments": args}}),
-        )
-        .await;
-        assert_tool_ok(&resp);
-    }
-
-    // browser_extract_markdown → text
-    let resp = roundtrip(
-        &mut client_out,
-        &mut client_lines,
-        serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "browser_extract_markdown", "arguments": {}}}),
-    )
-    .await;
-    assert_tool_ok(&resp);
-
-    // browser_screenshot → image content block
-    let resp = roundtrip(
-        &mut client_out,
-        &mut client_lines,
-        serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "browser_screenshot", "arguments": {"full_page": false}}}),
-    )
-    .await;
-    let first = resp
-        .get("result")
-        .and_then(|r| r.get("content"))
-        .and_then(|c| c.as_array())
-        .and_then(|a| a.first())
-        .expect("image content");
-    assert_eq!(
-        first.get("type").and_then(|v| v.as_str()),
-        Some("image"),
-        "screenshot should be image content: {first}"
-    );
-
-    // ping → result
-    let resp = roundtrip(
-        &mut client_out,
-        &mut client_lines,
-        serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "ping", "params": {}}),
-    )
-    .await;
-    assert!(resp.get("error").is_none());
-
-    // Drop client → server loop EOF → clean teardown.
-    drop(client_out);
-    drop(client_lines);
-    server.await.expect("server task");
+    port
 }
 
 fn tool_text(resp: &Value) -> String {
