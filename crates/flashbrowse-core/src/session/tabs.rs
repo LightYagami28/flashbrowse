@@ -1,6 +1,23 @@
 use super::*;
 
-impl BrowserSession {
+/// Test-only: make `select_tab`'s per-session state restore fail.
+///
+/// The restore only fails when a real CDP call rejects it, and nothing
+/// reachable makes that happen deterministically after a successful attach:
+/// a `chrome://` target accepts `Fetch.enable`, an invalid route rule is
+/// rejected before it is ever stored, and a crashed renderer fails at attach
+/// instead. So the failure is injected. Without it the ownership bug is
+/// invisible, because the old code was already correct on the success path.
+#[cfg(test)]
+static SELECT_TAB_RESTORE_FAILS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn fail_select_tab_restore_for_tests(fail: bool) {
+    SELECT_TAB_RESTORE_FAILS.store(fail, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl CdpSession {
     /// Create a new isolated session inside an existing `browserContextId` on the same Chrome.
     pub async fn new_in_context(
         client: Arc<CdpClient>,
@@ -134,8 +151,13 @@ impl BrowserSession {
             config,
         )
         .await?;
-        replacement.browser_context_id = self.browser_context_id.clone();
         let restore = async {
+            #[cfg(test)]
+            if SELECT_TAB_RESTORE_FAILS.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(CoreError::NavigationFailed(
+                    "injected per-session state restore failure".to_string(),
+                ));
+            }
             if !self.extra_headers.is_empty() {
                 replacement
                     .set_extra_headers(self.extra_headers.clone())
@@ -153,6 +175,11 @@ impl BrowserSession {
         }
         let _ = target::detach_from_target(&self.client, &self.session_id).await;
         replacement.chrome = self.chrome.take();
+        // Ownership of the context id moves to the replacement in one step, at
+        // the commit point. `Drop` disposes a context id that is still set, so
+        // handing it over any earlier would let a failed restore, or a panic
+        // inside it, destroy the context `self` is still attached to.
+        replacement.browser_context_id = self.browser_context_id.take();
         *self = replacement;
         Ok(self.last_tree.clone())
     }
@@ -220,11 +247,6 @@ impl BrowserSession {
         self.driver.set_resource_policy(policy).await?;
         self.resource_policy = policy;
         Ok(())
-    }
-
-    /// Whether text-only AV blocking is active.
-    pub fn text_only(&self) -> bool {
-        self.resource_policy == ResourcePolicy::TextOnly
     }
 
     /// Raw `CdpClient` handle (escape hatch for advanced callers).

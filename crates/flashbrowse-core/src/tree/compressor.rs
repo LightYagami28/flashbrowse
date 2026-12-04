@@ -268,14 +268,27 @@ fn ancestor_name_is_rendered(role: &str) -> bool {
         && !matches!(role, "rowgroup" | "none" | "presentation" | "rootwebarea")
 }
 
+/// Roles whose `AXNode.value` is rendered by [`ax_extras`] as `value="..."`.
+fn role_renders_value(role: &str) -> bool {
+    matches!(
+        role,
+        "textbox" | "searchbox" | "combobox" | "slider" | "spinbutton"
+    )
+}
+
 /// True when an ancestor within `depth` has a node value equal to `text`.
 ///
 /// Chromium exposes an input's value both as `AXNode.value` and as a
 /// `StaticText` child, so the text would be emitted twice (`value="Ada"` and
 /// `Text: Ada`).
+///
+/// Only ancestors whose role actually renders its value count. Chromium also
+/// sets `value` on a contenteditable container's generic node, which is never
+/// printed; treating that as a duplicate dropped the only copy of the text.
 fn ancestor_value_matches(
     parent_of: &HashMap<&str, &str>,
     index: &HashMap<&str, &AXNode>,
+    role_of: &HashMap<&str, String>,
     start: &str,
     text: &str,
     depth: usize,
@@ -291,9 +304,12 @@ fn ancestor_value_matches(
         let Some(node) = index.get(parent) else {
             return false;
         };
-        if let Some(value) = node.value.as_ref() {
-            if value.as_text().trim() == text {
-                return true;
+        let prole = role_of.get(parent).map(String::as_str).unwrap_or("");
+        if role_renders_value(prole) {
+            if let Some(value) = node.value.as_ref() {
+                if value.as_text().trim() == text {
+                    return true;
+                }
             }
         }
         cur = parent;

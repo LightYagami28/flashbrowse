@@ -284,6 +284,53 @@ fn input_value_is_reported() {
 }
 
 #[test]
+fn input_value_still_suppresses_duplicate_statictext() {
+    let mut tb = node("1", "textbox", "Name", Some(9));
+    tb.value = Some(val("Ada"));
+    let nodes = vec![
+        with_children(tb, &["2"]),
+        node("2", "statictext", "Ada", None),
+    ];
+    let (out, _) = compress(&nodes);
+    let names: Vec<&str> = out.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["Name"], "no duplicate text line: {names:?}");
+    assert!(out[0].extras.iter().any(|e| e == "value=\"Ada\""));
+    assert!(
+        !out.iter()
+            .any(|n| n.role == "text" && n.name.contains("Ada")),
+        "the value line already carries the text: {names:?}"
+    );
+}
+
+/// Chromium sets `value` on a contenteditable container's generic node, but
+/// only input-like roles render it. Treating the unrendered value as a
+/// duplicate dropped the editor's only visible text from the tree.
+#[test]
+fn generic_value_does_not_hide_editable_text() {
+    let mut editor = node("2", "generic", "", Some(12));
+    editor.value = Some(val("seed text"));
+    let nodes = vec![
+        with_children(node("1", "rootwebarea", "editable", None), &["2"]),
+        with_children(editor, &["3"]),
+        node("3", "statictext", "seed text", None),
+    ];
+    let (out, _) = compress(&nodes);
+    let names: Vec<&str> = out.iter().map(|n| n.name.as_str()).collect();
+    assert!(
+        names.contains(&"seed text"),
+        "editable text must survive: {names:?}"
+    );
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.contains("seed text"))
+            .count(),
+        1,
+        "the text must be emitted exactly once: {names:?}"
+    );
+}
+
+#[test]
 fn table_row_keeps_cell_text() {
     // table > rowgroup > row > cell > statictext
     let nodes = vec![

@@ -122,7 +122,7 @@ impl NetActivity {
     }
 }
 
-impl BrowserSession {
+impl CdpSession {
     /// `Title`/`URL` header fields via in-page evaluation (best-effort).
     pub(super) async fn refresh_title_url(&mut self) {
         if let Ok(r) = runtime::evaluate(&self.client, &self.session_id, "document.title").await {

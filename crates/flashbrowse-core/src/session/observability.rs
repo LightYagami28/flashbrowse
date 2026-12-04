@@ -1,6 +1,6 @@
 use super::*;
 
-impl BrowserSession {
+impl CdpSession {
     /// Captured console messages and uncaught page exceptions (bounded to 200 entries).
     pub fn console_entries(&self, level: Option<&str>) -> Vec<ConsoleEntry> {
         self.console.list(level)

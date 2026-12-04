@@ -1,6 +1,6 @@
 use super::*;
 
-impl BrowserSession {
+impl CdpSession {
     /// Raw (uncompressed) AX tree nodes, for debugging the compressor.
     pub async fn raw_ax_nodes(
         &self,
@@ -31,15 +31,37 @@ impl BrowserSession {
         let (nodes, map) = compress(&raw);
         let rendered = render_nested(&self.title, &self.url, &nodes);
         self.action_sessions = build_action_sessions(&nodes, &node_sessions);
+        self.action_labels = build_action_labels(&nodes);
         self.action_map = map;
         self.last_tree = rendered.clone();
         Ok(rendered)
     }
 
-    pub(super) fn frame_for_action(&self, action_id: u32) -> (String, Option<i64>) {
+    pub(super) fn frame_for_action(&self, action_id: u32) -> (String, Option<i64>, bool) {
         match self.action_sessions.get(&action_id) {
-            Some(fs) => (fs.session_id.clone(), fs.owner_backend),
-            None => (self.session_id.clone(), None),
+            Some(fs) => (fs.session_id.clone(), fs.owner_backend, fs.out_of_process),
+            None => (self.session_id.clone(), None, false),
+        }
+    }
+
+    /// Offset for a coordinate that came from `DOM.getBoxModel`.
+    ///
+    /// Measured against Chromium, not assumed: on the main session the quads of
+    /// an element inside an in-process frame are already main-frame relative,
+    /// for a same-origin and for a cross-origin frame alike, while an
+    /// out-of-process frame's own session reports frame-local quads. Only the
+    /// latter needs the owner offset added. A coordinate that came from in-page
+    /// `getBoundingClientRect` is always frame-local and must use
+    /// [`Self::frame_offset`] instead.
+    pub(super) async fn box_model_offset(
+        &self,
+        owner_backend: Option<i64>,
+        out_of_process: bool,
+    ) -> (f64, f64) {
+        if out_of_process {
+            self.frame_offset(owner_backend).await
+        } else {
+            (0.0, 0.0)
         }
     }
 
@@ -61,8 +83,9 @@ impl BrowserSession {
             .action_map
             .get(&action_id)
             .ok_or(CoreError::ActionNotFound(action_id))?;
-        let (dom_sid, owner) = self.frame_for_action(action_id);
-        self.click_at_backend(&dom_sid, owner, backend).await?;
+        let (dom_sid, owner, out_of_process) = self.frame_for_action(action_id);
+        self.click_at_backend(&dom_sid, owner, out_of_process, backend)
+            .await?;
         self.post_action_settle(Duration::from_millis(400)).await?;
         self.refresh_title_url().await;
         self.rebuild_tree().await
@@ -74,13 +97,13 @@ impl BrowserSession {
             .action_map
             .get(&action_id)
             .ok_or(CoreError::ActionNotFound(action_id))?;
-        let (dom_sid, owner) = self.frame_for_action(action_id);
+        let (dom_sid, owner, out_of_process) = self.frame_for_action(action_id);
         if let Err(e) = dom::scroll_into_view_if_needed(&self.client, &dom_sid, backend).await {
             tracing::warn!(target: "flashbrowse_core::session", backend, "scrollIntoViewIfNeeded failed (proceeding): {e}");
         }
         let resp = dom::get_box_model(&self.client, &dom_sid, backend).await?;
         let (cx, cy) = box_center(&resp.model).ok_or(CoreError::NoBoxModel(action_id))?;
-        let (ox, oy) = self.frame_offset(owner).await;
+        let (ox, oy) = self.box_model_offset(owner, out_of_process).await;
         let (x, y) = (cx + ox, cy + oy);
         input::dispatch_mouse_event(
             &self.client,
@@ -102,14 +125,16 @@ impl BrowserSession {
         self.rebuild_tree().await
     }
 
-    async fn fill_backend(
+    pub(super) async fn fill_backend(
         &self,
         dom_sid: &str,
         owner: Option<i64>,
+        out_of_process: bool,
         backend: i64,
         text: &str,
     ) -> Result<(), CoreError> {
-        self.click_at_backend(dom_sid, owner, backend).await?;
+        self.click_at_backend(dom_sid, owner, out_of_process, backend)
+            .await?;
         for ev in [select_all_event(), backspace_event()] {
             let down = ev.clone();
             input::dispatch_key_event(&self.client, &self.session_id, &down).await?;
@@ -127,8 +152,9 @@ impl BrowserSession {
             .action_map
             .get(&action_id)
             .ok_or(CoreError::ActionNotFound(action_id))?;
-        let (dom_sid, owner) = self.frame_for_action(action_id);
-        self.fill_backend(&dom_sid, owner, backend, text).await?;
+        let (dom_sid, owner, out_of_process) = self.frame_for_action(action_id);
+        self.fill_backend(&dom_sid, owner, out_of_process, backend, text)
+            .await?;
         self.post_action_settle(Duration::from_millis(200)).await?;
         self.rebuild_tree().await
     }
@@ -150,8 +176,11 @@ impl BrowserSession {
                 ));
                 break;
             };
-            let (dom_sid, owner) = self.frame_for_action(*action_id);
-            if let Err(err) = self.fill_backend(&dom_sid, owner, backend, value).await {
+            let (dom_sid, owner, out_of_process) = self.frame_for_action(*action_id);
+            if let Err(err) = self
+                .fill_backend(&dom_sid, owner, out_of_process, backend, value)
+                .await
+            {
                 failed = Some((*action_id, err.to_string()));
                 break;
             }
@@ -171,11 +200,11 @@ impl BrowserSession {
             .action_map
             .get(&action_id)
             .ok_or(CoreError::ActionNotFound(action_id))?;
-        let (dom_sid, owner) = self.frame_for_action(action_id);
+        let (dom_sid, owner, out_of_process) = self.frame_for_action(action_id);
         let _ = dom::scroll_into_view_if_needed(&self.client, &dom_sid, backend).await;
         let resp = dom::get_box_model(&self.client, &dom_sid, backend).await?;
         let (cx, cy) = box_center(&resp.model).ok_or(CoreError::NoBoxModel(action_id))?;
-        let (ox, oy) = self.frame_offset(owner).await;
+        let (ox, oy) = self.box_model_offset(owner, out_of_process).await;
         Ok((cx + ox, cy + oy))
     }
 
@@ -385,48 +414,6 @@ impl BrowserSession {
         self.rebuild_tree().await
     }
 
-    /// `select(action_id, text)`: pick a `<select>` option by visible text
-    /// or value, dispatch `change` + `input`, then rebuild.
-    ///
-    /// Implemented via `DOM.resolveNode` + `Runtime.callFunctionOn` so the
-    /// native dropdown popup is never opened (opening it would swallow
-    /// subsequent input events and leave the tree in `expanded` state).
-    ///
-    /// The match text goes to the page as a plain JSON string. It must not be
-    /// pre-encoded: `serde_json::to_string` + re-wrapping delivered the literal
-    /// quotes, so `want` was `"France"` with quotes and no option matched.
-    pub async fn select(&mut self, action_id: u32, text: &str) -> Result<String, CoreError> {
-        let backend = *self
-            .action_map
-            .get(&action_id)
-            .ok_or(CoreError::ActionNotFound(action_id))?;
-        let (dom_sid, _) = self.frame_for_action(action_id);
-        let resolved = dom::resolve_node(&self.client, &dom_sid, backend).await?;
-        let object_id = resolved
-            .object
-            .object_id
-            .ok_or(CoreError::NoBackendId(action_id))?;
-        let resp = runtime::call_function_on(
-                &self.client,
-                &dom_sid,
-                &object_id,
-                "function(want) { if (!this || this.tagName !== 'SELECT') return 'not-a-select'; for (const o of this.options) { if (o.text.trim() === want.trim() || o.value === want) { this.value = o.value; this.dispatchEvent(new Event('change', { bubbles: true })); this.dispatchEvent(new Event('input', { bubbles: true })); return 'ok:' + o.value; } } return 'no-match'; }",
-                vec![Value::String(text.to_string())],
-            )
-            .await?;
-        let outcome = resp
-            .result
-            .value
-            .as_ref()
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        if !outcome.starts_with("ok:") {
-            tracing::warn!(target: "flashbrowse_core::session", action_id, text, outcome, "select failed");
-        }
-        self.post_action_settle(Duration::from_millis(200)).await?;
-        self.rebuild_tree().await
-    }
-
     /// `press_key(key)`: single key or modifier chord (e.g. `"Control+K"`, `"Shift+Tab"`) -> rebuild.
     pub async fn press_key(&mut self, key: &str) -> Result<String, CoreError> {
         let chord = crate::actions::keys::resolve_chord(key)
@@ -480,7 +467,7 @@ impl BrowserSession {
 
     /// Wait for post-action page activity (in-flight network + DOM stability)
     /// instead of a hardcoded sleep.
-    async fn post_action_settle(&self, max_wait: Duration) -> Result<(), CoreError> {
+    pub(super) async fn post_action_settle(&self, max_wait: Duration) -> Result<(), CoreError> {
         flashbrowse_cdp::runtime::run(self.post_action_settle_inner(max_wait)).await?;
         Ok(())
     }
@@ -514,7 +501,7 @@ impl BrowserSession {
     /// Wait until `backend` is visible + stable (actionability check -
     /// Playwright-parity, beats fixed-sleep clicking). Polls box center;
     /// stable = same center twice in a row, visible = center inside viewport.
-    async fn wait_for_actionable(
+    pub(super) async fn wait_for_actionable(
         &self,
         dom_session_id: &str,
         backend: i64,
@@ -582,14 +569,15 @@ impl BrowserSession {
     }
 
     /// Drive a single mouse click at the backend node's box center.
-    async fn click_at_backend(
+    pub(super) async fn click_at_backend(
         &self,
         dom_session_id: &str,
         owner_backend: Option<i64>,
+        out_of_process: bool,
         backend: i64,
     ) -> Result<(), CoreError> {
         let (cx, cy) = self.wait_for_actionable(dom_session_id, backend).await?;
-        let (ox, oy) = self.frame_offset(owner_backend).await;
+        let (ox, oy) = self.box_model_offset(owner_backend, out_of_process).await;
         let (x, y) = (cx + ox, cy + oy);
         for ty in ["mouseMoved", "mousePressed", "mouseReleased"] {
             input::dispatch_mouse_event(

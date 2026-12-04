@@ -1,6 +1,6 @@
 use super::*;
 
-impl BrowserSession {
+impl CdpSession {
     /// Extract clean Markdown (boss-level `browser_extract_markdown`).
     pub async fn extract_markdown(&self) -> Result<String, CoreError> {
         let resp = runtime::evaluate(&self.client, &self.session_id, EXTRACT_SCRIPT).await?;
@@ -35,11 +35,49 @@ impl BrowserSession {
     /// So the prepare window also re-requests the images (see
     /// [`Self::reload_blocked_images`]), which is what actually makes pixels
     /// appear.
+    ///
+    /// `opts.marks` is ignored here; use [`Self::screenshot_marked`] for a
+    /// labelled capture.
     pub async fn screenshot(&self, opts: ScreenshotOptions) -> Result<String, CoreError> {
-        flashbrowse_cdp::runtime::run(self.screenshot_inner(opts)).await?
+        let (png, _) = flashbrowse_cdp::runtime::run(self.capture_png_inner(opts)).await??;
+        Ok(png)
     }
 
-    async fn screenshot_inner(&self, opts: ScreenshotOptions) -> Result<String, CoreError> {
+    /// Capture a screenshot and draw a numbered tag for every action ID that
+    /// intersects the captured region.
+    ///
+    /// The labels are composited onto the returned PNG **after** capture, so
+    /// the page is never mutated: the accessibility tree, the layout, and any
+    /// later screenshot are unaffected. See [`crate::marks`].
+    pub async fn screenshot_marked(
+        &self,
+        opts: ScreenshotOptions,
+    ) -> Result<crate::marks::MarkedScreenshot, CoreError> {
+        flashbrowse_cdp::runtime::run(self.screenshot_marked_inner(opts)).await?
+    }
+
+    async fn screenshot_marked_inner(
+        &self,
+        opts: ScreenshotOptions,
+    ) -> Result<crate::marks::MarkedScreenshot, CoreError> {
+        let transform_opts = opts.clone();
+        let (png, clip) = self.capture_png_inner(opts).await?;
+        let (marks, omitted) = self.collect_mark_boxes().await?;
+        let transform = self.mark_transform(&transform_opts, clip.as_ref()).await?;
+        let mut marked =
+            crate::marks::composite(&png, &marks, transform).map_err(CoreError::MarksFailed)?;
+        marked.omitted = omitted;
+        Ok(marked)
+    }
+
+    /// Capture the PNG and report the clip that produced it.
+    ///
+    /// The clip is returned because a marked capture has to know where the
+    /// image starts in document space.
+    async fn capture_png_inner(
+        &self,
+        opts: ScreenshotOptions,
+    ) -> Result<(String, Option<page::Viewport>), CoreError> {
         // Validate action_id before lifting resource blocks or mutating page state.
         if let Some(action_id) = opts.action_id {
             if !self.action_map.contains_key(&action_id) {
@@ -82,7 +120,7 @@ impl BrowserSession {
                     .action_map
                     .get(&action_id)
                     .ok_or(CoreError::ActionNotFound(action_id))?;
-                let (dom_sid, owner) = self.frame_for_action(action_id);
+                let (dom_sid, owner, out_of_process) = self.frame_for_action(action_id);
                 let _ = dom::scroll_into_view_if_needed(&self.client, &dom_sid, backend).await;
                 let resp = dom::get_box_model(&self.client, &dom_sid, backend).await?;
                 let quad = if resp.model.border.len() >= 8 {
@@ -93,13 +131,18 @@ impl BrowserSession {
                 let [x1, y1, x2, y2, x3, y3, x4, y4, ..] = quad.as_slice() else {
                     return Err(CoreError::NoBoxModel(action_id));
                 };
-                let (ox, oy) = self.frame_offset(owner).await;
+                let (ox, oy) = self.box_model_offset(owner, out_of_process).await;
+                // `DOM.getBoxModel` quads are viewport relative while a
+                // `Page.captureScreenshot` clip is document relative, so the
+                // visual viewport offset has to be added. Without it a clip on
+                // a scrolled page captures the wrong region.
+                let (page_x, page_y) = self.visual_viewport_offset().await?;
                 let xs = [*x1, *x2, *x3, *x4];
                 let ys = [*y1, *y2, *y3, *y4];
-                let min_x = xs.into_iter().fold(f64::INFINITY, f64::min) + ox;
-                let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max) + ox;
-                let min_y = ys.into_iter().fold(f64::INFINITY, f64::min) + oy;
-                let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max) + oy;
+                let min_x = xs.into_iter().fold(f64::INFINITY, f64::min) + ox + page_x;
+                let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max) + ox + page_x;
+                let min_y = ys.into_iter().fold(f64::INFINITY, f64::min) + oy + page_y;
+                let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max) + oy + page_y;
                 let width = (max_x - min_x).max(1.0);
                 let height = (max_y - min_y).max(1.0);
                 Some(page::Viewport {
@@ -112,14 +155,143 @@ impl BrowserSession {
             } else {
                 None
             };
-            self.driver
-                .capture_screenshot_clipped(opts.full_page && clip.is_none(), clip)
-                .await
+            let png = self
+                .driver
+                .capture_screenshot_clipped(opts.full_page && clip.is_none(), clip.clone())
+                .await?;
+            Ok::<_, CoreError>((png, clip))
         }
         .await;
         self.restore_resource_policy().await?;
         guard.armed = false;
         capture_res
+    }
+
+    /// Offset of the visual viewport inside the document, in CSS pixels.
+    ///
+    /// `visualViewport` is preferred because it also accounts for pinch zoom;
+    /// `layoutViewport` and `window.scrollX/Y` are the fallbacks.
+    async fn visual_viewport_offset(&self) -> Result<(f64, f64), CoreError> {
+        if let Ok(metrics) = page::get_layout_metrics(&self.client, &self.session_id).await {
+            if let Some(viewport) = metrics.visual_viewport.or(metrics.layout_viewport) {
+                return Ok((viewport.page_x, viewport.page_y));
+            }
+        }
+        let value = self
+            .driver
+            .evaluate("({ x: window.scrollX || 0, y: window.scrollY || 0 })")
+            .await?;
+        let x = value.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let y = value.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        Ok((x, y))
+    }
+
+    /// Device pixel ratio the capture will be rendered at.
+    async fn device_pixel_ratio(&self) -> Result<f64, CoreError> {
+        let value = self.driver.evaluate("window.devicePixelRatio || 1").await?;
+        let ratio = value.as_f64().unwrap_or(1.0);
+        if ratio.is_finite() && ratio > 0.0 {
+            Ok(ratio)
+        } else {
+            Ok(1.0)
+        }
+    }
+
+    /// Where the captured image starts in document CSS pixels, and its scale.
+    async fn mark_transform(
+        &self,
+        opts: &ScreenshotOptions,
+        clip: Option<&page::Viewport>,
+    ) -> Result<crate::marks::MarkTransform, CoreError> {
+        let ratio = self.device_pixel_ratio().await?;
+        let (origin_x, origin_y, scale) = match clip {
+            Some(viewport) => (viewport.x, viewport.y, ratio * viewport.scale),
+            None if opts.full_page => (0.0, 0.0, ratio),
+            None => {
+                let (page_x, page_y) = self.visual_viewport_offset().await?;
+                (page_x, page_y, ratio)
+            }
+        };
+        Ok(crate::marks::MarkTransform {
+            origin_x,
+            origin_y,
+            scale,
+        })
+    }
+
+    /// Document-space boxes for the action IDs in the current action map, plus
+    /// how many IDs were left out by [`crate::marks::MAX_MARK_BOXES`].
+    ///
+    /// Nothing is scrolled into view: a mark must describe where an element is
+    /// in the captured picture, not where it would be after scrolling.
+    async fn collect_mark_boxes(&self) -> Result<(Vec<crate::marks::MarkBox>, usize), CoreError> {
+        let (page_x, page_y) = self.visual_viewport_offset().await?;
+        let mut ids: Vec<u32> = self.action_map.keys().copied().collect();
+        ids.sort_unstable();
+        let omitted = ids.len().saturating_sub(crate::marks::MAX_MARK_BOXES);
+        ids.truncate(crate::marks::MAX_MARK_BOXES);
+        let mut owner_offsets: HashMap<i64, (f64, f64)> = HashMap::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(backend) = self.action_map.get(&id).copied() else {
+                continue;
+            };
+            let (dom_sid, owner, out_of_process) = self.frame_for_action(id);
+            let Ok(resp) = dom::get_box_model(&self.client, &dom_sid, backend).await else {
+                // A node that lost its box (detached, display:none, or in a
+                // frame that went away) simply gets no mark.
+                continue;
+            };
+            let quad = if resp.model.border.len() >= 8 {
+                &resp.model.border
+            } else {
+                &resp.model.content
+            };
+            let [x1, y1, x2, y2, x3, y3, x4, y4, ..] = quad.as_slice() else {
+                continue;
+            };
+            let (ox, oy) = if out_of_process {
+                match owner {
+                    Some(owner_backend) => match owner_offsets.get(&owner_backend) {
+                        Some(offset) => *offset,
+                        None => {
+                            let offset = self.frame_offset(Some(owner_backend)).await;
+                            owner_offsets.insert(owner_backend, offset);
+                            offset
+                        }
+                    },
+                    None => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let xs = [*x1, *x2, *x3, *x4];
+            let ys = [*y1, *y2, *y3, *y4];
+            let min_x = xs.into_iter().fold(f64::INFINITY, f64::min) + ox + page_x;
+            let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max) + ox + page_x;
+            let min_y = ys.into_iter().fold(f64::INFINITY, f64::min) + oy + page_y;
+            let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max) + oy + page_y;
+            let width = max_x - min_x;
+            let height = max_y - min_y;
+            if !width.is_finite() || !height.is_finite() || width < 0.5 || height < 0.5 {
+                continue;
+            }
+            let (role, name) = self
+                .action_labels
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| (String::from("element"), String::new()));
+            out.push(crate::marks::MarkBox {
+                action_id: id,
+                role,
+                name,
+                x: min_x,
+                y: min_y,
+                width,
+                height,
+            });
+        }
+        Ok((out, omitted))
     }
 
     /// Resolve once pending font loads settle and report the final

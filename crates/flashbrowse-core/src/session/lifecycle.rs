@@ -1,6 +1,6 @@
 use super::*;
 
-impl BrowserSession {
+impl CdpSession {
     /// Launch Chromium, attach, apply stealth + network filtering.
     pub async fn launch(config: SessionConfig) -> Result<Self, CoreError> {
         flashbrowse_cdp::runtime::run(Self::launch_inner(config)).await?
@@ -111,6 +111,7 @@ impl BrowserSession {
             net,
             action_map: ActionMap::new(),
             action_sessions: HashMap::new(),
+            action_labels: ActionLabels::new(),
             title: String::new(),
             url: String::new(),
             last_tree: String::new(),
@@ -270,6 +271,7 @@ impl BrowserSession {
             net,
             action_map: ActionMap::new(),
             action_sessions: HashMap::new(),
+            action_labels: ActionLabels::new(),
             title: String::new(),
             url: String::new(),
             last_tree: String::new(),
@@ -404,15 +406,147 @@ impl BrowserSession {
         }
     }
 
-    /// Close an isolated context and report a CDP disposal failure to its caller.
-    /// If disposal fails, the cleanup guard schedules a best-effort retry.
+    /// Close an isolated context and report a disposal failure to its caller.
+    ///
+    /// A `Target.disposeBrowserContext` that returns `Ok` is not proof that the
+    /// context is gone, so the result is verified against
+    /// `Target.getBrowserContexts` and disposed once more if Chrome still
+    /// lists it. Verification is advisory: an unreadable answer is logged
+    /// rather than turned into an error, because the dispose already succeeded
+    /// and a wedged browser must not make a good close look like a failure.
+    /// Whenever the context may still exist the guard stays armed, so its
+    /// `Drop` schedules one more best-effort attempt instead of leaking it.
     pub async fn close_isolated_context(mut self) -> Result<(), CoreError> {
         let Some(browser_context_id) = self.browser_context_id.take() else {
             self.shutdown().await;
             return Ok(());
         };
-        let mut cleanup = BrowserContextCleanup::new(self.client.clone(), browser_context_id);
-        cleanup.dispose().await?;
-        Ok(())
+        let mut cleanup =
+            BrowserContextCleanup::new(self.client.clone(), browser_context_id.clone());
+        if let Err(error) = cleanup.dispose().await {
+            // Chrome can report a context that is already gone. That is the
+            // outcome we wanted, so verify instead of failing the close.
+            tracing::debug!(target: "flashbrowse_core::session", %error, "isolated context disposal reported an error; verifying");
+            cleanup.browser_context_id = Some(browser_context_id.clone());
+            return match self.context_is_listed(&browser_context_id).await {
+                Ok(false) => Ok(()),
+                Ok(true) => Err(CoreError::ContextNotDisposed(browser_context_id)),
+                Err(error) => {
+                    tracing::warn!(target: "flashbrowse_core::session", %error, "could not verify isolated context disposal");
+                    Ok(())
+                }
+            };
+        }
+        let still_listed = match self.context_is_listed(&browser_context_id).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::warn!(target: "flashbrowse_core::session", %error, "could not verify isolated context disposal");
+                return Ok(());
+            }
+        };
+        if !still_listed {
+            return Ok(());
+        }
+        tracing::warn!(target: "flashbrowse_core::session", browser_context_id, "Chrome still lists the context after disposal; retrying once");
+        cleanup.browser_context_id = Some(browser_context_id.clone());
+        if let Err(error) = cleanup.dispose().await {
+            // Chrome can finish the removal between the check and the retry and
+            // then answer "not found", which is the outcome we wanted. The
+            // re-check below decides, so keep the guard armed for now.
+            tracing::debug!(target: "flashbrowse_core::session", %error, "the isolated context disposal retry reported an error");
+            cleanup.browser_context_id = Some(browser_context_id.clone());
+        }
+        match self.context_is_listed(&browser_context_id).await {
+            Ok(true) => {
+                cleanup.browser_context_id = Some(browser_context_id.clone());
+                Err(CoreError::ContextNotDisposed(browser_context_id))
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                tracing::warn!(target: "flashbrowse_core::session", %error, "could not verify the isolated context disposal retry");
+                cleanup.browser_context_id = Some(browser_context_id.clone());
+                Ok(())
+            }
+        }
+    }
+
+    /// True when Chrome still reports this isolated context.
+    async fn context_is_listed(&self, browser_context_id: &str) -> Result<bool, CoreError> {
+        #[cfg(test)]
+        match CONTEXT_VERIFY_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            VERIFY_ERRORS => {
+                return Err(CoreError::NavigationFailed(
+                    "injected Target.getBrowserContexts failure".to_string(),
+                ))
+            }
+            VERIFY_ALWAYS_LISTED => return Ok(true),
+            _ => {}
+        }
+        let listed = target::get_browser_contexts(&self.client).await?;
+        Ok(listed
+            .browser_context_ids
+            .iter()
+            .any(|id| id == browser_context_id))
+    }
+}
+
+/// Test-only override for the disposal verification.
+///
+/// `Target.getBrowserContexts` cannot be made to fail, or to keep listing a
+/// context Chrome has dropped, while `Target.disposeBrowserContext` succeeds:
+/// both travel the same client and the same browser. So the two verification
+/// outcomes are injected. Without this the advisory and `ContextNotDisposed`
+/// branches have no coverage at all, because the real browser always answers.
+#[cfg(test)]
+pub(crate) const VERIFY_REAL: u8 = 0;
+#[cfg(test)]
+pub(crate) const VERIFY_ERRORS: u8 = 1;
+#[cfg(test)]
+pub(crate) const VERIFY_ALWAYS_LISTED: u8 = 2;
+
+#[cfg(test)]
+static CONTEXT_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_context_verify_mode_for_tests(mode: u8) {
+    CONTEXT_VERIFY_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Dropping an isolated session without an explicit close must still dispose
+/// its browser context.
+///
+/// `shutdown` and `close_isolated_context` take the id first, so this only runs
+/// on the paths that abandon a session: a cancelled MCP teardown, a panic, or a
+/// caller that simply drops the value. Without it the context survives until
+/// the CDP connection drops, which is a leak for as long as the browser lives.
+impl Drop for CdpSession {
+    fn drop(&mut self) {
+        let Some(browser_context_id) = self.browser_context_id.take() else {
+            return;
+        };
+        let client = Arc::clone(&self.client);
+        let schedule = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match flashbrowse_cdp::runtime::spawn(async move {
+                match flashbrowse_cdp::runtime::run(target::dispose_browser_context(
+                    &client,
+                    &browser_context_id,
+                ))
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) | Err(error) => {
+                        tracing::warn!(%error, "deferred isolated browser context cleanup failed");
+                    }
+                }
+            }) {
+                Ok(_task) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "could not schedule isolated browser context cleanup");
+                }
+            }
+        }));
+        if let Err(payload) = schedule {
+            flashbrowse_cdp::runtime::discard_panic_payload(payload);
+        }
     }
 }

@@ -13,7 +13,7 @@ use flashbrowse_cdp::protocol::{
 use flashbrowse_cdp::{CdpClient, CdpError, ChromeProcess, LaunchOptions};
 use serde_json::Value;
 
-use crate::actions::fill::{backspace_event, select_all_event};
+use crate::actions::fill::{backspace_event, escape_event, select_all_event};
 use crate::actions::{box_center, ScrollDirection};
 use crate::driver::{BrowserDriver, CdpDriver, FrameSession};
 use crate::engine::BrowserEngine;
@@ -30,14 +30,19 @@ use crate::stealth::{
 use crate::tree::{compress, render_nested, ActionMap};
 
 mod actions;
+mod bidi;
 mod capture;
+mod dispatch;
 mod lifecycle;
 mod navigation;
 mod observability;
+mod select;
+mod select_scripts;
 mod settling;
 mod storage;
 mod tabs;
 
+use bidi::BidiSession;
 use settling::NetActivity;
 
 /// Best-effort cleanup for an isolated Chrome context while unwinding or when
@@ -216,6 +221,34 @@ pub enum CoreError {
     NavigationFailed(String),
     #[error("unsupported browser engine: {0}")]
     UnsupportedEngine(String),
+    /// A Firefox WebDriver BiDi failure. Kept separate from
+    /// [`CoreError::NavigationFailed`] so a transport timeout or a protocol
+    /// error does not read as "browser error page".
+    #[error("Firefox WebDriver BiDi error: {0}")]
+    Bidi(#[from] flashbrowse_bidi::BidiError),
+    /// Set-of-marks compositing failed. The capture itself succeeded, but the
+    /// labels could not be drawn, so the caller is told instead of receiving
+    /// an unmarked image that claims to carry marks.
+    #[error("screenshot marks failed: {0}")]
+    MarksFailed(String),
+    /// `select` was pointed at something that is neither a `<select>` nor a
+    /// combobox.
+    #[error("action id [{action_id}] is not a select or combobox (found {found})")]
+    NotACombobox { action_id: u32, found: String },
+    /// `select` found no option matching the wanted text. The selection is
+    /// unchanged.
+    #[error("no option matching {wanted:?} in action id [{action_id}]; available: {available}")]
+    SelectNoMatch {
+        action_id: u32,
+        wanted: String,
+        available: String,
+    },
+    /// `select` could not complete for a reason other than a missing option.
+    #[error("select failed: {0}")]
+    SelectFailed(String),
+    /// Chrome still reports an isolated browser context after disposal.
+    #[error("isolated browser context was not disposed: {0}")]
+    ContextNotDisposed(String),
 }
 
 /// Session launch configuration.
@@ -225,17 +258,17 @@ pub struct SessionConfig {
     pub chrome_path: Option<PathBuf>,
     /// Network resource load policy (AX tree format is unchanged).
     pub resource_policy: ResourcePolicy,
-    /// Browser engine (`firefox` requires `flashbrowse-bidi`, not yet wired in CLI).
+    /// Browser engine (`chrome` or `firefox`).
     pub engine: BrowserEngine,
     /// Pass `--no-sandbox` (containers/CI). `None` → `FLASHBROWSE_NO_SANDBOX` env.
     pub no_sandbox: Option<bool>,
-    /// Extra Chromium CLI args.
+    /// Extra browser CLI args.
     pub extra_args: Vec<String>,
-    /// Keep Chromium alive after parent CLI exit (`open --session-id`).
+    /// Keep browser alive after parent CLI exit (`open --session-id`).
     pub persistent: bool,
     /// Default disposition for native JavaScript dialogs.
     pub dialog_policy: DialogPolicy,
-    /// Use an existing Chrome profile when launching a managed browser.
+    /// Use an existing browser profile when launching a managed browser.
     pub user_data_dir: Option<PathBuf>,
     /// Attach to an existing Chrome debugging endpoint instead of launching.
     pub cdp_url: Option<String>,
@@ -245,6 +278,75 @@ pub struct SessionConfig {
     pub mcp_file_root: Option<PathBuf>,
     /// Stealth User-Agent/platform/Client-Hints profile (`host-native` default).
     pub stealth_profile: StealthProfile,
+}
+
+/// Engine-aware configuration that keeps Firefox options out of SessionConfig.
+#[derive(Debug, Clone, Default)]
+pub struct EngineSessionConfig {
+    pub base: SessionConfig,
+    pub firefox_path: Option<PathBuf>,
+    pub bidi_url: Option<String>,
+}
+
+impl EngineSessionConfig {
+    /// Validate the selected browser engine and attachment flags.
+    pub fn validate_engine(&self) -> Result<(), CoreError> {
+        if self.base.cdp_url.is_some() && self.bidi_url.is_some() {
+            return Err(CoreError::NavigationFailed(
+                "--cdp-url and --bidi-url cannot be used together".into(),
+            ));
+        }
+        match self.base.engine {
+            BrowserEngine::Chrome => {
+                if self.bidi_url.is_some() {
+                    return Err(CoreError::NavigationFailed(
+                        "--bidi-url requires --engine firefox".into(),
+                    ));
+                }
+                if self.base.cdp_url.is_some() && self.base.user_data_dir.is_some() {
+                    return Err(CoreError::NavigationFailed(
+                        "--cdp-url and --user-data-dir cannot be used together".into(),
+                    ));
+                }
+            }
+            BrowserEngine::Firefox => {
+                if self.base.cdp_url.is_some() {
+                    return Err(CoreError::NavigationFailed(
+                        "--cdp-url requires --engine chrome".into(),
+                    ));
+                }
+                if self.bidi_url.is_some() && self.base.user_data_dir.is_some() {
+                    return Err(CoreError::NavigationFailed(
+                        "--bidi-url and --user-data-dir cannot be used together".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<SessionConfig> for EngineSessionConfig {
+    fn from(base: SessionConfig) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::ops::Deref for EngineSessionConfig {
+    type Target = SessionConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl std::ops::DerefMut for EngineSessionConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.base
+    }
 }
 
 /// Native JavaScript dialog handling policy.
@@ -360,7 +462,7 @@ fn install_download_tracker(
 }
 
 impl SessionConfig {
-    /// Launch is Chrome-only until BiDi Firefox lands.
+    /// Validate that this legacy configuration can launch or attach Chrome.
     pub fn validate_engine(&self) -> Result<(), CoreError> {
         if self.engine != BrowserEngine::Chrome {
             return Err(CoreError::UnsupportedEngine(format!(
@@ -572,6 +674,10 @@ pub struct ScreenshotOptions {
     pub timeout_ms: u64,
     /// Optional element ID to clip the screenshot to its bounding box.
     pub action_id: Option<u32>,
+    /// Draw a numbered tag for every action ID that intersects the capture.
+    /// Only [`BrowserSession::screenshot_marked`] honors this; the plain
+    /// [`BrowserSession::screenshot`] path returns unmarked pixels.
+    pub marks: bool,
 }
 
 impl Default for ScreenshotOptions {
@@ -581,6 +687,7 @@ impl Default for ScreenshotOptions {
             prepare_lazy_content: true,
             timeout_ms: 8_000,
             action_id: None,
+            marks: false,
         }
     }
 }
@@ -720,11 +827,21 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// One headless browser + one flattened page target.
+/// One engine-neutral browser session (Chrome CDP or Firefox WebDriver BiDi).
 ///
 /// Action IDs are ephemeral: every `open`/`click`/`fill`/`scroll` rebuilds
 /// the tree and replaces `action_map`. Stale IDs return `ActionNotFound`.
-pub struct BrowserSession {
+pub struct EngineSession {
+    backend: SessionBackend,
+}
+
+enum SessionBackend {
+    Cdp(Box<CdpSession>),
+    Bidi(Box<BidiSession>),
+}
+
+/// One headless Chromium browser + one flattened page target.
+pub struct CdpSession {
     chrome: Option<ChromeProcess>,
     browser_ws_url: String,
     client: Arc<CdpClient>,
@@ -741,6 +858,10 @@ pub struct BrowserSession {
     net: NetActivity,
     action_map: ActionMap,
     action_sessions: HashMap<u32, FrameSession>,
+    /// Role and accessible name per action ID, captured with the action map so
+    /// a marked screenshot can label each mark without re-parsing the rendered
+    /// tree.
+    action_labels: ActionLabels,
     title: String,
     url: String,
     last_tree: String,
@@ -763,7 +884,7 @@ pub struct BrowserSession {
     _stop_tx: tokio::sync::watch::Sender<()>,
 }
 
-impl BrowserSession {
+impl CdpSession {
     /// Wait for any cancelled capture to finish restoring this session's
     /// network policy. MCP recovery uses this before making the session
     /// available to another tool call.
@@ -788,6 +909,7 @@ impl BrowserSession {
     pub fn invalidate_tree(&mut self) {
         self.action_map.clear();
         self.action_sessions.clear();
+        self.action_labels.clear();
         self.last_tree.clear();
     }
 
@@ -821,7 +943,7 @@ impl BrowserSession {
         &self.target_id
     }
 
-    /// Set a one-action override. It is consumed by the next dialog event.
+    /// Override the default decision for the next JavaScript dialog.
     pub fn set_dialog_override(&self, accept: bool, prompt_text: Option<String>) {
         if let Ok(mut state) = self.dialog_state.lock() {
             state.override_decision = Some((accept, prompt_text));
@@ -829,13 +951,14 @@ impl BrowserSession {
         }
     }
 
+    /// Clear a pending JavaScript dialog override.
     pub fn clear_dialog_override(&self) {
         if let Ok(mut state) = self.dialog_state.lock() {
             state.override_decision = None;
         }
     }
 
-    /// Return and clear the most recently handled dialog, if any.
+    /// Take information about the most recently handled JavaScript dialog.
     pub fn take_dialog_info(&self) -> Option<DialogInfo> {
         self.dialog_state
             .lock()
@@ -855,20 +978,47 @@ fn adjacent_history_entry(
     history.entries.get(index)
 }
 
-/// Metadata emitted by [`BrowserSession::detach`] for `close`/`act` files.
+/// Metadata emitted by [`BrowserSession::detach`] for legacy Chrome callers.
 #[derive(Debug, Clone)]
 pub struct DetachedSession {
     /// Browser WebSocket URL (`ws://127.0.0.1:...`).
     pub browser_ws_url: String,
-    /// Live page `targetId`.
+    /// Live page `targetId` (or BiDi browsing context id).
     pub target_id: String,
-    /// Chromium OS pid.
+    /// Browser OS pid.
     pub pid: u32,
     /// Profile dir (owned by the session file; removed by `close`).
     pub user_data_dir: PathBuf,
     /// Resource policy at launch time.
     pub resource_policy: ResourcePolicy,
 }
+
+/// Engine-tagged metadata emitted when detaching an [`EngineSession`].
+#[derive(Debug, Clone)]
+pub struct EngineDetachedSession {
+    pub engine: BrowserEngine,
+    pub browser_ws_url: String,
+    pub target_id: String,
+    pub pid: u32,
+    pub user_data_dir: PathBuf,
+    pub resource_policy: ResourcePolicy,
+}
+
+impl From<DetachedSession> for EngineDetachedSession {
+    fn from(session: DetachedSession) -> Self {
+        Self {
+            engine: BrowserEngine::Chrome,
+            browser_ws_url: session.browser_ws_url,
+            target_id: session.target_id,
+            pid: session.pid,
+            user_data_dir: session.user_data_dir,
+            resource_policy: session.resource_policy,
+        }
+    }
+}
+
+/// The concrete Chrome session retained for source compatibility.
+pub type BrowserSession = CdpSession;
 
 /// Cheap content fingerprint of a compressed tree: roles, names and the
 /// action-id -> backend-id mapping. Detects semantic changes (role
@@ -904,6 +1054,23 @@ fn build_action_sessions(
             if let Some(fs) = node_sessions.get(&n.node_id) {
                 out.insert(id, fs.clone());
             }
+        }
+    }
+    out
+}
+
+/// Action ID to `(role, accessible name)`, rebuilt with every action map.
+pub type ActionLabels = HashMap<u32, (String, String)>;
+
+/// Capture the role and accessible name of every actionable node.
+///
+/// Stored alongside the action map so a marked screenshot labels each mark
+/// from structured data instead of re-parsing the rendered tree.
+pub(crate) fn build_action_labels(nodes: &[crate::tree::SemanticNode]) -> ActionLabels {
+    let mut out = ActionLabels::new();
+    for node in nodes {
+        if let Some(id) = node.action_id {
+            out.insert(id, (node.role.clone(), node.name.clone()));
         }
     }
     out

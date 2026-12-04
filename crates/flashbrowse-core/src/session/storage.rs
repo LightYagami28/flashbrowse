@@ -1,6 +1,6 @@
 use super::*;
 
-impl BrowserSession {
+impl CdpSession {
     /// Export Playwright-compatible cookies and per-origin localStorage.
     pub async fn export_storage_state(&self) -> Result<Value, CoreError> {
         let cookies: Value = self
@@ -87,7 +87,7 @@ impl BrowserSession {
             .action_map
             .get(&action_id)
             .ok_or(CoreError::ActionNotFound(action_id))?;
-        let (dom_sid, _) = self.frame_for_action(action_id);
+        let (dom_sid, _, _) = self.frame_for_action(action_id);
         let object = dom::resolve_node(&self.client, &dom_sid, backend).await?;
         let object_id = object
             .object

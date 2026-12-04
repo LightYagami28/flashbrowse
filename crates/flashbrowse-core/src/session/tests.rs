@@ -6,9 +6,15 @@ mod settle_shadow_tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        schedule_faithful_render_restore, target, BrowserContextCleanup, BrowserSession,
+        schedule_faithful_render_restore, target, BrowserContextCleanup, BrowserSession, CoreError,
         SessionConfig,
     };
+
+    /// The injected fault modes are process-wide, so every test that sets one
+    /// takes this lock. Two tests that each set and clear the same global race
+    /// each other when they run in parallel, and one of them then reads the
+    /// other's mode.
+    static FAULT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn deferred_capture_restore_holds_the_gate_until_complete() {
@@ -224,8 +230,206 @@ mod settle_shadow_tests {
             all_targets.target_infos
         );
         assert!(default_tabs.iter().all(|tab| {
-            tab.browser_context_id.as_deref() == default_session.target_context_id.as_deref()
+            tab.browser_context_id.as_deref() == default_session.target_context_id()
         }));
+
+        isolated
+            .close_isolated_context()
+            .await
+            .expect("close context");
+        default_session.shutdown().await;
+    }
+
+    /// A verification failure must not turn a successful close into an error.
+    ///
+    /// `Target.getBrowserContexts` cannot be made to fail while the dispose
+    /// succeeds, so the failure is injected. The close already did its job, and
+    /// reporting it as failed would be a regression on a path that worked.
+    #[tokio::test]
+    async fn an_unreadable_verification_does_not_fail_a_successful_close() {
+        if flashbrowse_cdp::test_support::skip_no_chrome() {
+            return;
+        }
+        let _fault = FAULT_LOCK.lock().await;
+        let config = SessionConfig {
+            no_sandbox: Some(true),
+            ..SessionConfig::default()
+        };
+        let default_session = match BrowserSession::launch(config.clone()).await {
+            Ok(session) => session,
+            Err(error) => {
+                flashbrowse_cdp::test_support::skip(&format!(
+                    "Chrome could not launch for the verification test: {error}"
+                ));
+                return;
+            }
+        };
+        let isolated = default_session
+            .create_isolated_context(&config)
+            .await
+            .expect("create isolated context");
+        let context_id = isolated
+            .browser_context_id()
+            .expect("isolated context id")
+            .to_string();
+
+        super::lifecycle::set_context_verify_mode_for_tests(super::lifecycle::VERIFY_ERRORS);
+        let outcome = isolated.close_isolated_context().await;
+        super::lifecycle::set_context_verify_mode_for_tests(super::lifecycle::VERIFY_REAL);
+
+        assert!(
+            outcome.is_ok(),
+            "an unreadable verification must not fail a close that succeeded: {outcome:?}"
+        );
+        let listed = target::get_browser_contexts(&default_session.client())
+            .await
+            .expect("Target.getBrowserContexts")
+            .browser_context_ids;
+        assert!(
+            !listed.contains(&context_id),
+            "the context must really be gone: {listed:?}"
+        );
+        default_session.shutdown().await;
+    }
+
+    /// A context Chrome keeps listing is reported, and the guard still retries.
+    ///
+    /// The retry is what keeps this from being a leak: the error tells the
+    /// caller the close did not take, and the armed guard schedules one more
+    /// attempt rather than walking away from the context.
+    #[tokio::test]
+    async fn a_context_that_stays_listed_reports_and_retries() {
+        if flashbrowse_cdp::test_support::skip_no_chrome() {
+            return;
+        }
+        let _fault = FAULT_LOCK.lock().await;
+        let config = SessionConfig {
+            no_sandbox: Some(true),
+            ..SessionConfig::default()
+        };
+        let default_session = match BrowserSession::launch(config.clone()).await {
+            Ok(session) => session,
+            Err(error) => {
+                flashbrowse_cdp::test_support::skip(&format!(
+                    "Chrome could not launch for the ContextNotDisposed test: {error}"
+                ));
+                return;
+            }
+        };
+        let isolated = default_session
+            .create_isolated_context(&config)
+            .await
+            .expect("create isolated context");
+        let context_id = isolated
+            .browser_context_id()
+            .expect("isolated context id")
+            .to_string();
+
+        super::lifecycle::set_context_verify_mode_for_tests(super::lifecycle::VERIFY_ALWAYS_LISTED);
+        let outcome = isolated.close_isolated_context().await;
+        super::lifecycle::set_context_verify_mode_for_tests(super::lifecycle::VERIFY_REAL);
+
+        match outcome {
+            Err(CoreError::ContextNotDisposed(id)) => {
+                assert_eq!(id, context_id, "the error must name the context");
+            }
+            other => panic!("expected ContextNotDisposed, got {other:?}"),
+        }
+
+        // The armed guard schedules one more attempt on drop, so the context
+        // must still end up gone rather than leaking.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let listed = target::get_browser_contexts(&default_session.client())
+                .await
+                .expect("Target.getBrowserContexts")
+                .browser_context_ids;
+            if !listed.contains(&context_id) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the armed guard must still dispose the context: {listed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        default_session.shutdown().await;
+    }
+
+    /// A tab switch whose per-session state restore fails must leave the
+    /// isolated context alive.
+    ///
+    /// This is the regression test for the ownership bug: the replacement used
+    /// to be handed the context id before the restore ran, so a failed restore
+    /// dropped the replacement with the id still set and disposed the context
+    /// the caller was still attached to. On the success path the old code was
+    /// already correct, so only the error path can tell the two apart.
+    #[tokio::test]
+    async fn a_failed_tab_switch_keeps_the_isolated_context_alive() {
+        if flashbrowse_cdp::test_support::skip_no_chrome() {
+            return;
+        }
+        let _fault = FAULT_LOCK.lock().await;
+        let config = SessionConfig {
+            no_sandbox: Some(true),
+            ..SessionConfig::default()
+        };
+        let default_session = match BrowserSession::launch(config.clone()).await {
+            Ok(session) => session,
+            Err(error) => {
+                flashbrowse_cdp::test_support::skip(&format!(
+                    "Chrome could not launch for the failed tab switch test: {error}"
+                ));
+                return;
+            }
+        };
+        let mut isolated = default_session
+            .create_isolated_context(&config)
+            .await
+            .expect("create isolated context");
+        let context_id = isolated
+            .browser_context_id()
+            .expect("isolated context id")
+            .to_string();
+        let second = target::create_target_in_context(
+            &isolated.client(),
+            "data:text/html,<p>second tab</p>",
+            Some(&context_id),
+        )
+        .await
+        .expect("create a second tab in the isolated context")
+        .target_id;
+
+        super::tabs::fail_select_tab_restore_for_tests(true);
+        let outcome = isolated.select_tab(&second, &config).await;
+        super::tabs::fail_select_tab_restore_for_tests(false);
+        assert!(
+            outcome.is_err(),
+            "the injected restore failure must surface: {outcome:?}"
+        );
+
+        let listed = target::get_browser_contexts(&default_session.client())
+            .await
+            .expect("Target.getBrowserContexts")
+            .browser_context_ids;
+        assert!(
+            listed.contains(&context_id),
+            "a failed tab switch must not dispose the context the caller still owns: {listed:?}"
+        );
+        assert_eq!(
+            isolated.browser_context_id(),
+            Some(context_id.as_str()),
+            "the session must still own its context"
+        );
+
+        let tree = isolated
+            .open("data:text/html,<p>still usable</p>")
+            .await
+            .expect("the session must still open a page after a failed tab switch");
+        assert!(
+            tree.contains("still usable"),
+            "the recovered tree must show the new page: {tree}"
+        );
 
         isolated
             .close_isolated_context()

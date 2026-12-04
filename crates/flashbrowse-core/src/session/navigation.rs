@@ -8,7 +8,7 @@ struct SettleSnapshot {
     raw_nodes: Vec<flashbrowse_cdp::protocol::accessibility::AXNode>,
 }
 
-impl BrowserSession {
+impl CdpSession {
     /// Navigate and return the compressed, numbered action tree.
     ///
     /// Return a tree only after the current navigation has a stable,
@@ -584,6 +584,7 @@ impl BrowserSession {
         });
         self.action_map = map;
         self.action_sessions = action_sessions;
+        self.action_labels = build_action_labels(&nodes);
         self.last_tree = rendered.clone();
         tracing::debug!(target: "flashbrowse_core::session", ms = t_open.elapsed().as_millis(),
             nodes = nodes.len(),

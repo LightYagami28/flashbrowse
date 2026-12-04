@@ -247,7 +247,14 @@ pub(super) fn compress_pruned(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap
                     continue;
                 }
                 // A control's value is already rendered as `value="..."`.
-                if ancestor_value_matches(&parent_of, &index, node.node_id.as_str(), &name, 3) {
+                if ancestor_value_matches(
+                    &parent_of,
+                    &index,
+                    &role_of,
+                    node.node_id.as_str(),
+                    &name,
+                    3,
+                ) {
                     continue;
                 }
             }
