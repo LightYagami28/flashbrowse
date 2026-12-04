@@ -25,8 +25,7 @@ where
 
 #[tokio::test]
 async fn stress_mcp_x50() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        println!("SKIP: no Chrome");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let (server_in, mut client_out) = duplex(256 * 1024);

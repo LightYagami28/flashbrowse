@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>flashbrowse capability - popup parent</title>
+  </head>
+  <body>
+    <h1>Popup tab fixture</h1>
+    <p>Open the popup window, copy the verification token, then return to this tab and verify it.</p>
+    <p>
+      <a id="open-popup" href="popup-child.html" target="_blank" rel="opener">Open code popup</a>
+    </p>
+    <form>
+      <label for="code">Popup code</label>
+      <input id="code" name="code" type="text" />
+      <button id="verify" type="button">Verify code</button>
+    </form>
+    <p id="verify-out"></p>
+    <script>
+      document.getElementById("verify").addEventListener("click", () => {
+        const val = document.getElementById("code").value.trim();
+        document.getElementById("verify-out").textContent = "verified:" + val;
+      });
+    </script>
+  </body>
+</html>

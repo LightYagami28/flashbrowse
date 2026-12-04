@@ -1,0 +1,705 @@
+//! Dispatch layer routing [`EngineSession`] API calls to Chrome CDP or Firefox BiDi.
+
+use super::*;
+use crate::actions::ScrollDirection;
+use flashbrowse_cdp::protocol::accessibility::AXNode;
+use flashbrowse_cdp::protocol::target::TargetInfo;
+
+impl BidiSession {
+    pub(super) fn invalidate_tree(&mut self) {
+        self.action_map.clear();
+        self.action_labels.clear();
+        self.last_tree.clear();
+    }
+}
+
+impl CdpSession {
+    #[cfg(test)]
+    pub(super) fn target_context_id(&self) -> Option<&str> {
+        self.target_context_id.as_deref()
+    }
+}
+
+impl EngineSession {
+    pub async fn launch(config: EngineSessionConfig) -> Result<Self, CoreError> {
+        config.validate_engine()?;
+        match config.engine {
+            BrowserEngine::Chrome => Ok(Self {
+                backend: SessionBackend::Cdp(Box::new(CdpSession::launch(config.base).await?)),
+            }),
+            BrowserEngine::Firefox => Ok(Self {
+                backend: SessionBackend::Bidi(Box::new(BidiSession::launch(config).await?)),
+            }),
+        }
+    }
+
+    pub async fn attach(
+        ws_url: String,
+        target_id: Option<String>,
+        config: &EngineSessionConfig,
+    ) -> Result<Self, CoreError> {
+        Self::attach_with_target_url(ws_url, target_id, None, config).await
+    }
+
+    /// Attach to a stored Firefox target, using its URL only if Firefox has
+    /// re-minted the browsing-context id since the previous BiDi session.
+    pub async fn attach_with_target_url(
+        ws_url: String,
+        target_id: Option<String>,
+        expected_url: Option<String>,
+        config: &EngineSessionConfig,
+    ) -> Result<Self, CoreError> {
+        config.validate_engine()?;
+        match config.engine {
+            BrowserEngine::Chrome => Ok(Self {
+                backend: SessionBackend::Cdp(Box::new(
+                    CdpSession::attach(ws_url, target_id, &config.base).await?,
+                )),
+            }),
+            BrowserEngine::Firefox => Ok(Self {
+                backend: SessionBackend::Bidi(Box::new(
+                    BidiSession::attach_with_target_url(ws_url, target_id, expected_url, config)
+                        .await?,
+                )),
+            }),
+        }
+    }
+
+    pub async fn new_in_context(
+        client: Arc<CdpClient>,
+        browser_ws_url: String,
+        browser_context_id: String,
+        config: &SessionConfig,
+    ) -> Result<Self, CoreError> {
+        Ok(Self {
+            backend: SessionBackend::Cdp(Box::new(
+                CdpSession::new_in_context(client, browser_ws_url, browser_context_id, config)
+                    .await?,
+            )),
+        })
+    }
+
+    pub async fn create_isolated_context(
+        &self,
+        config: &EngineSessionConfig,
+    ) -> Result<Self, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => Ok(Self {
+                backend: SessionBackend::Cdp(Box::new(
+                    s.create_isolated_context(&config.base).await?,
+                )),
+            }),
+            SessionBackend::Bidi(s) => Ok(Self {
+                backend: SessionBackend::Bidi(Box::new(s.create_isolated_context(config).await?)),
+            }),
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn wait_for_capture_restoration(&self) -> Result<(), CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.wait_for_capture_restoration().await,
+            SessionBackend::Bidi(s) => s.wait_for_capture_restoration().await,
+        }
+    }
+
+    pub fn engine(&self) -> BrowserEngine {
+        match &self.backend {
+            SessionBackend::Cdp(_) => BrowserEngine::Chrome,
+            SessionBackend::Bidi(_) => BrowserEngine::Firefox,
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.client().is_connected(),
+            SessionBackend::Bidi(s) => s.client.is_connected(),
+        }
+    }
+
+    /// Raw CDP client handle when backed by Chrome (returns `None` for Firefox BiDi).
+    pub fn client(&self) -> Option<Arc<CdpClient>> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => Some(s.client()),
+            SessionBackend::Bidi(_) => None,
+        }
+    }
+
+    pub fn action_map(&self) -> &ActionMap {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.action_map(),
+            SessionBackend::Bidi(s) => &s.action_map,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn invalidate_tree(&mut self) {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.invalidate_tree(),
+            SessionBackend::Bidi(s) => s.invalidate_tree(),
+        }
+    }
+
+    pub fn last_tree(&self) -> &str {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.last_tree(),
+            SessionBackend::Bidi(s) => &s.last_tree,
+        }
+    }
+
+    pub fn last_settle(&self) -> Option<&crate::observability::SettleBreakdown> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.last_settle(),
+            SessionBackend::Bidi(s) => s.last_settle.as_ref(),
+        }
+    }
+
+    pub fn page_title(&self) -> &str {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.page_title(),
+            SessionBackend::Bidi(s) => &s.title,
+        }
+    }
+
+    pub fn page_url(&self) -> &str {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.page_url(),
+            SessionBackend::Bidi(s) => &s.url,
+        }
+    }
+
+    pub fn current_url(&self) -> &str {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.current_url(),
+            SessionBackend::Bidi(s) => &s.url,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.session_id(),
+            SessionBackend::Bidi(s) => &s.bidi_session_id,
+        }
+    }
+
+    pub fn target_id(&self) -> &str {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.target_id(),
+            SessionBackend::Bidi(s) => &s.context_id,
+        }
+    }
+
+    pub fn browser_ws_url(&self) -> &str {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.browser_ws_url(),
+            SessionBackend::Bidi(s) => &s.ws_url,
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.pid(),
+            SessionBackend::Bidi(s) => s.pid(),
+        }
+    }
+
+    pub fn user_data_dir(&self) -> Option<&PathBuf> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.user_data_dir(),
+            SessionBackend::Bidi(s) => s.user_data_dir(),
+        }
+    }
+
+    pub fn browser_context_id(&self) -> Option<&str> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.browser_context_id(),
+            SessionBackend::Bidi(s) => s.owned_user_context.as_deref(),
+        }
+    }
+
+    pub fn set_dialog_override(&self, accept: bool, prompt_text: Option<String>) {
+        let state = match &self.backend {
+            SessionBackend::Cdp(s) => &s.dialog_state,
+            SessionBackend::Bidi(s) => &s.dialog_state,
+        };
+        if let Ok(mut state) = state.lock() {
+            state.override_decision = Some((accept, prompt_text));
+            state.last_dialog = None;
+        }
+    }
+
+    pub fn clear_dialog_override(&self) {
+        let state = match &self.backend {
+            SessionBackend::Cdp(s) => &s.dialog_state,
+            SessionBackend::Bidi(s) => &s.dialog_state,
+        };
+        if let Ok(mut state) = state.lock() {
+            state.override_decision = None;
+        }
+    }
+
+    pub fn take_dialog_info(&self) -> Option<DialogInfo> {
+        let state = match &self.backend {
+            SessionBackend::Cdp(s) => &s.dialog_state,
+            SessionBackend::Bidi(s) => &s.dialog_state,
+        };
+        state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.last_dialog.take())
+    }
+
+    pub async fn open(&mut self, url: &str) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.open(url).await,
+            SessionBackend::Bidi(s) => s.open(url).await,
+        }
+    }
+
+    pub async fn open_with_raw_snapshot(
+        &mut self,
+        url: &str,
+    ) -> Result<(String, Vec<AXNode>), CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.open_with_raw_snapshot(url).await,
+            SessionBackend::Bidi(s) => s.open_with_raw_snapshot(url).await,
+        }
+    }
+
+    pub async fn back(&mut self) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.back().await,
+            SessionBackend::Bidi(s) => s.back().await,
+        }
+    }
+
+    pub async fn forward(&mut self) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.forward().await,
+            SessionBackend::Bidi(s) => s.forward().await,
+        }
+    }
+
+    pub async fn reload(&mut self, ignore_cache: bool) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.reload(ignore_cache).await,
+            SessionBackend::Bidi(s) => s.reload(ignore_cache).await,
+        }
+    }
+
+    pub async fn wait_for(
+        &mut self,
+        condition: WaitCondition,
+        timeout_ms: u64,
+    ) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.wait_for(condition, timeout_ms).await,
+            SessionBackend::Bidi(s) => s.wait_for(condition, timeout_ms).await,
+        }
+    }
+
+    pub async fn raw_ax_nodes(&self) -> Result<Vec<AXNode>, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.raw_ax_nodes().await,
+            SessionBackend::Bidi(s) => s.raw_ax_nodes().await,
+        }
+    }
+
+    pub async fn evaluate(&self, expression: &str) -> Result<Value, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.evaluate(expression).await,
+            SessionBackend::Bidi(s) => s.evaluate(expression).await,
+        }
+    }
+
+    pub async fn evaluate_scroll_y(&self) -> f64 {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.evaluate_scroll_y().await,
+            SessionBackend::Bidi(s) => s.evaluate_scroll_y().await,
+        }
+    }
+
+    pub async fn rebuild_tree(&mut self) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.rebuild_tree().await,
+            SessionBackend::Bidi(s) => s.rebuild_tree().await,
+        }
+    }
+
+    pub async fn click(&mut self, action_id: u32) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.click(action_id).await,
+            SessionBackend::Bidi(s) => s.click(action_id).await,
+        }
+    }
+
+    pub async fn hover(&mut self, action_id: u32) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.hover(action_id).await,
+            SessionBackend::Bidi(s) => s.hover(action_id).await,
+        }
+    }
+
+    pub async fn fill(&mut self, action_id: u32, text: &str) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.fill(action_id, text).await,
+            SessionBackend::Bidi(s) => s.fill(action_id, text).await,
+        }
+    }
+
+    pub async fn fill_form(
+        &mut self,
+        fields: &[(u32, String)],
+    ) -> Result<FillFormOutcome, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.fill_form(fields).await,
+            SessionBackend::Bidi(s) => s.fill_form(fields).await,
+        }
+    }
+
+    pub async fn double_click(&mut self, action_id: u32) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.double_click(action_id).await,
+            SessionBackend::Bidi(s) => s.double_click(action_id).await,
+        }
+    }
+
+    pub async fn right_click(&mut self, action_id: u32) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.right_click(action_id).await,
+            SessionBackend::Bidi(s) => s.right_click(action_id).await,
+        }
+    }
+
+    pub async fn drag_and_drop(
+        &mut self,
+        source_id: u32,
+        target_id: u32,
+    ) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.drag_and_drop(source_id, target_id).await,
+            SessionBackend::Bidi(s) => s.drag_and_drop(source_id, target_id).await,
+        }
+    }
+
+    pub async fn scroll(
+        &mut self,
+        direction: ScrollDirection,
+        amount: f64,
+    ) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.scroll(direction, amount).await,
+            SessionBackend::Bidi(s) => s.scroll(direction, amount).await,
+        }
+    }
+
+    pub async fn scroll_at(
+        &mut self,
+        action_id: Option<u32>,
+        direction: ScrollDirection,
+        amount: f64,
+    ) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.scroll_at(action_id, direction, amount).await,
+            SessionBackend::Bidi(s) => s.scroll_at(action_id, direction, amount).await,
+        }
+    }
+
+    pub async fn select(&mut self, action_id: u32, text: &str) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.select(action_id, text).await,
+            SessionBackend::Bidi(s) => s.select(action_id, text).await,
+        }
+    }
+
+    pub async fn press_key(&mut self, key: &str) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.press_key(key).await,
+            SessionBackend::Bidi(s) => s.press_key(key).await,
+        }
+    }
+
+    pub async fn extract_markdown(&self) -> Result<String, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.extract_markdown().await,
+            SessionBackend::Bidi(s) => s.extract_markdown().await,
+        }
+    }
+
+    pub async fn screenshot(&self, opts: ScreenshotOptions) -> Result<String, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.screenshot(opts).await,
+            SessionBackend::Bidi(s) => s.screenshot(opts).await,
+        }
+    }
+
+    /// Capture a screenshot with a numbered tag drawn on every action ID that
+    /// intersects it. See [`crate::marks`].
+    pub async fn screenshot_marked(
+        &self,
+        opts: ScreenshotOptions,
+    ) -> Result<crate::marks::MarkedScreenshot, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.screenshot_marked(opts).await,
+            SessionBackend::Bidi(s) => s.screenshot_marked(opts).await,
+        }
+    }
+
+    pub async fn screenshot_viewport(&self) -> Result<String, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.screenshot_viewport().await,
+            SessionBackend::Bidi(s) => s.screenshot_viewport().await,
+        }
+    }
+
+    pub async fn font_status(&self) -> Result<Value, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.font_status().await,
+            SessionBackend::Bidi(s) => s.font_status().await,
+        }
+    }
+
+    pub async fn emulate(&self, opts: EmulationOptions) -> Result<(), CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.emulate(opts).await,
+            SessionBackend::Bidi(s) => s.emulate(opts).await,
+        }
+    }
+
+    pub async fn reset_emulation(&self) -> Result<(), CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.reset_emulation().await,
+            SessionBackend::Bidi(s) => s.reset_emulation().await,
+        }
+    }
+
+    pub async fn grant_permissions(
+        &self,
+        origin: Option<&str>,
+        permissions: &[String],
+    ) -> Result<(), CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.grant_permissions(origin, permissions).await,
+            SessionBackend::Bidi(s) => s.grant_permissions(origin, permissions).await,
+        }
+    }
+
+    pub async fn print_to_pdf(&self, opts: PdfOptions) -> Result<Vec<u8>, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.print_to_pdf(opts).await,
+            SessionBackend::Bidi(s) => s.print_to_pdf(opts).await,
+        }
+    }
+
+    pub async fn print_to_pdf_with_options(
+        &self,
+        opts: PdfExportOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.print_to_pdf_with_options(opts).await,
+            SessionBackend::Bidi(s) => s.print_to_pdf_with_options(opts).await,
+        }
+    }
+
+    pub async fn list_tabs(&self) -> Result<Vec<TargetInfo>, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.list_tabs().await,
+            SessionBackend::Bidi(s) => s.list_tabs().await,
+        }
+    }
+
+    pub async fn recover_closed_active_tab(
+        &mut self,
+        config: &EngineSessionConfig,
+    ) -> Result<Vec<TargetInfo>, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.recover_closed_active_tab(&config.base).await,
+            SessionBackend::Bidi(s) => s.recover_closed_active_tab(config).await,
+        }
+    }
+
+    pub fn take_popup_for(
+        &self,
+        opener_id: &str,
+        existing: &std::collections::HashSet<String>,
+    ) -> Option<TargetInfo> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.take_popup_for(opener_id, existing),
+            SessionBackend::Bidi(s) => s.take_popup_for(opener_id, existing),
+        }
+    }
+
+    pub async fn select_tab(
+        &mut self,
+        target_id: &str,
+        config: &EngineSessionConfig,
+    ) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.select_tab(target_id, &config.base).await,
+            SessionBackend::Bidi(s) => s.select_tab(target_id, config).await,
+        }
+    }
+
+    pub async fn close_tab(
+        &mut self,
+        target_id: &str,
+        config: &EngineSessionConfig,
+    ) -> Result<Option<String>, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.close_tab(target_id, &config.base).await,
+            SessionBackend::Bidi(s) => s.close_tab(target_id, config).await,
+        }
+    }
+
+    pub fn resource_policy(&self) -> ResourcePolicy {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.resource_policy(),
+            SessionBackend::Bidi(s) => s.resource_policy,
+        }
+    }
+
+    pub async fn set_resource_policy(&mut self, policy: ResourcePolicy) -> Result<(), CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.set_resource_policy(policy).await,
+            SessionBackend::Bidi(s) => s.set_resource_policy(policy).await,
+        }
+    }
+
+    pub fn text_only(&self) -> bool {
+        self.resource_policy() == ResourcePolicy::TextOnly
+    }
+
+    pub fn console_entries(&self, level: Option<&str>) -> Vec<ConsoleEntry> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.console_entries(level),
+            SessionBackend::Bidi(s) => s.console_entries(level),
+        }
+    }
+
+    pub fn clear_console(&self) {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.clear_console(),
+            SessionBackend::Bidi(s) => s.clear_console(),
+        }
+    }
+
+    pub fn network_entries(&self, failed_only: bool) -> Vec<NetworkEntry> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.network_entries(failed_only),
+            SessionBackend::Bidi(s) => s.network_entries(failed_only),
+        }
+    }
+
+    pub async fn network_response_body(&self, request_id: &str) -> Result<String, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.network_response_body(request_id).await,
+            SessionBackend::Bidi(s) => s.network_response_body(request_id).await,
+        }
+    }
+
+    pub fn clear_network(&self) {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.clear_network(),
+            SessionBackend::Bidi(s) => s.clear_network(),
+        }
+    }
+
+    pub async fn set_extra_headers(
+        &mut self,
+        headers: HashMap<String, String>,
+    ) -> Result<(), CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.set_extra_headers(headers).await,
+            SessionBackend::Bidi(s) => s.set_extra_headers(headers).await,
+        }
+    }
+
+    pub async fn add_route(&self, rule: RouteRule) -> Result<(), CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.add_route(rule).await,
+            SessionBackend::Bidi(s) => s.add_route(rule).await,
+        }
+    }
+
+    pub fn list_routes(&self) -> Vec<RouteRule> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.list_routes(),
+            SessionBackend::Bidi(s) => s.list_routes(),
+        }
+    }
+
+    pub async fn clear_routes(&self) -> Result<(), CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.clear_routes().await,
+            SessionBackend::Bidi(s) => s.clear_routes().await,
+        }
+    }
+
+    pub async fn export_storage_state(&self) -> Result<Value, CoreError> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.export_storage_state().await,
+            SessionBackend::Bidi(s) => s.export_storage_state().await,
+        }
+    }
+
+    pub async fn import_storage_state(&mut self, state: &Value) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.import_storage_state(state).await,
+            SessionBackend::Bidi(s) => s.import_storage_state(state).await,
+        }
+    }
+
+    pub async fn upload_files(
+        &mut self,
+        action_id: u32,
+        files: &[PathBuf],
+    ) -> Result<String, CoreError> {
+        match &mut self.backend {
+            SessionBackend::Cdp(s) => s.upload_files(action_id, files).await,
+            SessionBackend::Bidi(s) => s.upload_files(action_id, files).await,
+        }
+    }
+
+    pub fn downloads(&self) -> Vec<DownloadInfo> {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.downloads(),
+            SessionBackend::Bidi(s) => s.downloads(),
+        }
+    }
+
+    pub fn download_dir(&self) -> &std::path::Path {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.download_dir(),
+            SessionBackend::Bidi(s) => s.download_dir(),
+        }
+    }
+
+    pub fn detached_metadata(&self) -> EngineDetachedSession {
+        match &self.backend {
+            SessionBackend::Cdp(s) => s.detached_metadata().into(),
+            SessionBackend::Bidi(s) => s.detached_metadata(),
+        }
+    }
+
+    /// Detach from the browser, ending any active WebDriver BiDi session first.
+    pub async fn detach_async(self) -> Result<EngineDetachedSession, CoreError> {
+        match self.backend {
+            SessionBackend::Cdp(s) => Ok(s.detach().into()),
+            SessionBackend::Bidi(s) => s.detach_async().await,
+        }
+    }
+
+    pub async fn shutdown(self) {
+        match self.backend {
+            SessionBackend::Cdp(s) => s.shutdown().await,
+            SessionBackend::Bidi(s) => s.shutdown().await,
+        }
+    }
+
+    pub async fn close_isolated_context(self) -> Result<(), CoreError> {
+        match self.backend {
+            SessionBackend::Cdp(s) => s.close_isolated_context().await,
+            SessionBackend::Bidi(s) => s.close_isolated_context().await,
+        }
+    }
+}

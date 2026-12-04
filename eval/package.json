@@ -5,7 +5,9 @@
   "description": "Task-level evaluation harness (dev-only, not shipped)",
   "scripts": {
     "verify": "node verify-tasks.mjs",
+    "test": "node --test tests/*.test.mjs",
     "run": "node run.mjs",
+    "run:mcode": "node run-mcode.mjs",
     "report": "node report.mjs"
   },
   "dependencies": {

@@ -11,8 +11,7 @@ fn fixture_file_url() -> String {
 
 #[tokio::test]
 async fn tree_stable_across_resource_policies() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let url = fixture_file_url();
@@ -42,8 +41,7 @@ async fn tree_stable_across_resource_policies() {
 
 #[tokio::test]
 async fn screenshot_returns_png_after_open() {
-    if flashbrowse_cdp::find_chrome(None).is_err() {
-        eprintln!("SKIP: no Chromium binary found");
+    if flashbrowse_cdp::test_support::skip_no_chrome() {
         return;
     }
     let url = fixture_file_url();
@@ -56,6 +54,7 @@ async fn screenshot_returns_png_after_open() {
             full_page: false,
             prepare_lazy_content: true,
             timeout_ms: 10_000,
+            ..Default::default()
         })
         .await
         .expect("screenshot");

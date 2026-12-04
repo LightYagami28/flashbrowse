@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Scoped combobox</title></head>
+<body>
+  <!-- A decoy that a whole-document scan would find first. -->
+  <nav role="menu">
+    <div role="menuitem" data-value="fr" id="decoy">France</div>
+  </nav>
+  <button id="trigger" role="combobox" aria-haspopup="listbox" aria-expanded="false"
+          aria-controls="listbox">Choose a country</button>
+  <div id="listbox" role="listbox" hidden>
+    <div role="option" data-value="fr">France</div>
+    <div role="option" data-value="jp">Japan</div>
+  </div>
+  <script>
+    const trigger = document.getElementById('trigger');
+    const listbox = document.getElementById('listbox');
+    const decoy = document.getElementById('decoy');
+    decoy.addEventListener('click', function () { window.__decoy = 'fr'; });
+    trigger.addEventListener('click', function () {
+      if (listbox.hasAttribute('hidden')) {
+        listbox.removeAttribute('hidden');
+        trigger.setAttribute('aria-expanded', 'true');
+      } else {
+        listbox.setAttribute('hidden', '');
+        trigger.setAttribute('aria-expanded', 'false');
+      }
+    });
+    for (const option of listbox.querySelectorAll('[role="option"]')) {
+      option.addEventListener('click', function () {
+        window.__selected = option.getAttribute('data-value');
+        trigger.textContent = option.textContent;
+        listbox.setAttribute('hidden', '');
+        trigger.setAttribute('aria-expanded', 'false');
+      });
+    }
+  </script>
+</body>
+</html>

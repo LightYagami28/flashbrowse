@@ -12,11 +12,134 @@
 //! flashbrowse close --session-id s1
 //! ```
 
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::print_stderr,
+        clippy::print_stdout,
+        clippy::string_slice,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
+
+#[cfg(all(not(test), panic = "abort"))]
+compile_error!("flashbrowse requires panic unwinding for MCP recovery.");
+
 mod commands;
 mod resource_policy;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
+
+fn main() -> std::process::ExitCode {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(location) = info.location() {
+            write_stderr_raw(format_args!(
+                "flashbrowse: unexpected internal panic at {}:{}\n",
+                location.file(),
+                location.line()
+            ));
+        } else {
+            write_stderr_raw(format_args!("flashbrowse: unexpected internal panic\n"));
+        }
+    }));
+
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    }));
+    let runtime = match built {
+        Ok(Ok(runtime)) => runtime,
+        Ok(Err(err)) => {
+            write_stderr(format_args!(
+                "flashbrowse: could not start the async runtime: {err}"
+            ));
+            return std::process::ExitCode::FAILURE;
+        }
+        Err(payload) => {
+            flashbrowse_core::async_runtime::discard_panic_payload(payload);
+            write_stderr(format_args!(
+                "flashbrowse: could not start the async runtime because of an internal failure"
+            ));
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run_cli())));
+    let result = match result {
+        Ok(result) => Some(result),
+        Err(payload) => {
+            flashbrowse_core::async_runtime::discard_panic_payload(payload);
+            None
+        }
+    };
+    let shutdown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    }));
+    if let Err(payload) = shutdown {
+        flashbrowse_core::async_runtime::discard_panic_payload(payload);
+        write_stderr(format_args!(
+            "flashbrowse: async runtime shutdown had an internal failure"
+        ));
+        return std::process::ExitCode::FAILURE;
+    }
+
+    let Some(result) = result else {
+        return std::process::ExitCode::FAILURE;
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err)
+            if err
+                .downcast_ref::<OutputError>()
+                .is_some_and(|err| err.0.kind() == std::io::ErrorKind::BrokenPipe) =>
+        {
+            std::process::ExitCode::SUCCESS
+        }
+        Err(err) => {
+            write_stderr(format_args!("flashbrowse: {err:#}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OutputError(std::io::Error);
+
+impl std::fmt::Display for OutputError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "could not write stdout: {}", self.0)
+    }
+}
+
+impl std::error::Error for OutputError {}
+
+fn write_stdout(message: std::fmt::Arguments<'_>) -> Result<(), OutputError> {
+    use std::io::Write;
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{message}")
+        .and_then(|()| output.flush())
+        .map_err(OutputError)
+}
+
+fn write_stderr_raw(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = std::io::stderr().lock().write_fmt(message);
+}
+
+fn write_stderr(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
 
 /// Parse `FLASHBROWSE_TEXT_ONLY` truthy values (`1|true|yes|on`).
 fn env_text_only() -> bool {
@@ -33,9 +156,17 @@ fn env_text_only() -> bool {
 #[derive(Debug, Parser)]
 #[command(name = "flashbrowse", version, about)]
 struct Cli {
+    /// Browser engine: `chrome` (default, CDP) or `firefox` (WebDriver BiDi).
+    #[arg(long, global = true, env = "FLASHBROWSE_ENGINE", default_value = "chrome", value_parser = ["chrome", "chromium", "firefox"])]
+    engine: String,
+
     /// Explicit Chromium path (overrides `CHROME_PATH`/`CHROME_BINARY`).
     #[arg(long, global = true, env = "CHROME_PATH")]
     chrome_path: Option<PathBuf>,
+
+    /// Explicit Firefox path (overrides `FIREFOX_PATH`).
+    #[arg(long, global = true, env = "FIREFOX_PATH")]
+    firefox_path: Option<PathBuf>,
 
     /// Block decorative media in addition to fonts/trackers.
     /// Env `FLASHBROWSE_TEXT_ONLY=1|true|yes` enables it; `0|false|no` disables
@@ -51,6 +182,10 @@ struct Cli {
     /// Env `FLASHBROWSE_RESOURCE_POLICY` is used when this flag is absent.
     #[arg(long, global = true)]
     resource_policy: Option<String>,
+
+    /// Stealth User-Agent/platform/Client-Hints profile: `host-native` (default) or `windows`.
+    #[arg(long, global = true, default_value = "host-native", value_parser = ["host-native", "windows"])]
+    stealth_profile: String,
 
     /// Enable debug logging to stderr.
     #[arg(short, long, global = true)]
@@ -68,7 +203,23 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Start the Model Context Protocol stdio server for AI agents.
-    Mcp,
+    Mcp {
+        /// Attach to an existing Chrome debugging endpoint instead of launching.
+        #[arg(long, conflicts_with_all = ["user_data_dir", "bidi_url"])]
+        cdp_url: Option<String>,
+        /// Attach to an existing Firefox WebDriver BiDi endpoint instead of launching.
+        #[arg(long, conflicts_with_all = ["user_data_dir", "cdp_url"])]
+        bidi_url: Option<String>,
+        /// Launch browser with this profile directory.
+        #[arg(long)]
+        user_data_dir: Option<PathBuf>,
+        /// Confine MCP browser storage-state files to this directory.
+        #[arg(long)]
+        storage_state_root: Option<PathBuf>,
+        /// Confine MCP uploads and downloads to this directory.
+        #[arg(long)]
+        file_root: Option<PathBuf>,
+    },
     /// Open a URL and display the token-compressed action tree.
     Open {
         /// Target URL. The scheme may be omitted: https is assumed, and local
@@ -77,6 +228,15 @@ enum Commands {
         /// Keep the browser alive for `act` (session id).
         #[arg(long)]
         session_id: Option<String>,
+        /// Attach to an existing Chrome debugging endpoint instead of launching.
+        #[arg(long, conflicts_with_all = ["user_data_dir", "bidi_url"])]
+        cdp_url: Option<String>,
+        /// Attach to an existing Firefox WebDriver BiDi endpoint instead of launching.
+        #[arg(long, conflicts_with_all = ["user_data_dir", "cdp_url"])]
+        bidi_url: Option<String>,
+        /// Launch browser with this profile directory.
+        #[arg(long)]
+        user_data_dir: Option<PathBuf>,
     },
     /// Execute a direct action against a persistent tab session.
     Act {
@@ -88,7 +248,7 @@ enum Commands {
         /// Action to perform.
         #[arg(long, default_value = "click")]
         action: String,
-        /// Text payload for `fill`, key for `press_key`, direction for `scroll`.
+        /// Text payload for `fill`, key for `press_key`, direction for `scroll`, or file path for `upload`.
         #[arg(long)]
         value: Option<String>,
     },
@@ -98,7 +258,8 @@ enum Commands {
         /// hosts (localhost, 127.0.0.1, LAN addresses) use http.
         url: String,
         /// Output format: `markdown`, `axtree` (compressed flat list),
-        /// `axtree-nested` (compressed, indented by depth), or `raw`
+        /// `axtree-nested` (compressed, indented by depth), `raw`, or
+        /// `fidelity` (raw and rendered snapshots from one open)
         /// (uncompressed CDP AX tree as JSON).
         #[arg(long, default_value = "markdown")]
         format: String,
@@ -133,9 +294,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Check for a newer release (respects FLASHBROWSE_UPDATE_CHANNEL).
+    /// Update flashbrowse to the latest release (respects FLASHBROWSE_UPDATE_CHANNEL).
     Update {
-        /// Only report, never print install instructions.
+        /// Only check if a newer release is available without installing.
         #[arg(long)]
         check: bool,
     },
@@ -147,9 +308,33 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+/// True when `id` was given on the command line (not from env or a default).
+///
+/// Global args are propagated to subcommand matches, so both levels are
+/// checked: `flashbrowse --engine firefox act ...` and
+/// `flashbrowse act ... --engine firefox` must behave the same.
+fn flag_was_explicit(matches: &clap::ArgMatches, id: &str) -> bool {
+    let from_cli = |m: &clap::ArgMatches| {
+        matches!(
+            m.value_source(id),
+            Some(clap::parser::ValueSource::CommandLine)
+        )
+    };
+    if from_cli(matches) {
+        return true;
+    }
+    matches
+        .subcommand()
+        .map(|(_, sub)| from_cli(sub))
+        .unwrap_or(false)
+}
+
+async fn run_cli() -> anyhow::Result<()> {
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let engine_explicit = flag_was_explicit(&matches, "engine");
+    let chrome_path_explicit = flag_was_explicit(&matches, "chrome_path");
+    let firefox_path_explicit = flag_was_explicit(&matches, "firefox_path");
     let text_only = cli.text_only || env_text_only();
     let resource_policy = resource_policy::resolve_resource_policy(
         text_only,
@@ -160,6 +345,37 @@ async fn main() -> anyhow::Result<()> {
     let log_format = cli
         .log_format
         .parse::<flashbrowse_core::observability::LogFormat>()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let engine = cli
+        .engine
+        .parse::<flashbrowse_core::BrowserEngine>()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    // A binary path for the engine that is NOT selected can only be ignored, so
+    // reject it when the user typed it. Values that merely came from the
+    // environment (`CHROME_PATH` is often set globally) stay tolerated.
+    // `doctor` is exempt: it probes BOTH browsers, so it legitimately takes a
+    // path for each one whatever `--engine` says.
+    let probes_both_engines = matches
+        .subcommand()
+        .is_some_and(|(name, _)| name == "doctor");
+    if !probes_both_engines {
+        match engine {
+            flashbrowse_core::BrowserEngine::Chrome if firefox_path_explicit => {
+                return Err(anyhow::anyhow!(
+                    "--firefox-path requires --engine firefox (selected engine: chrome)"
+                ));
+            }
+            flashbrowse_core::BrowserEngine::Firefox if chrome_path_explicit => {
+                return Err(anyhow::anyhow!(
+                    "--chrome-path requires --engine chrome (selected engine: firefox)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    let stealth_profile = cli
+        .stealth_profile
+        .parse::<flashbrowse_core::StealthProfile>()
         .map_err(|e| anyhow::anyhow!(e))?;
 
     // Stderr-only logging; stdout stays pure (critical for `mcp`).
@@ -173,6 +389,7 @@ async fn main() -> anyhow::Result<()> {
     match log_format {
         flashbrowse_core::observability::LogFormat::Json => {
             tracing_subscriber::fmt()
+                .log_internal_errors(false)
                 .with_writer(std::io::stderr)
                 .with_max_level(level)
                 .json()
@@ -182,6 +399,7 @@ async fn main() -> anyhow::Result<()> {
         }
         flashbrowse_core::observability::LogFormat::Text => {
             tracing_subscriber::fmt()
+                .log_internal_errors(false)
                 .with_writer(std::io::stderr)
                 .with_max_level(level)
                 .try_init()
@@ -189,8 +407,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Graceful shutdown: SIGINT/SIGTERM must not orphan a browser. (On Linux
-    // the child also gets PR_SET_PDEATHSIG, so even SIGKILL is covered.)
+    // Handle SIGINT and SIGTERM so owned browser process guards can run.
     //
     // `tokio::signal::unix` only exists on unix; Windows has no SIGTERM, so
     // console Ctrl+C (`ctrl_c`) is the only shutdown signal it can receive.
@@ -218,38 +435,81 @@ async fn main() -> anyhow::Result<()> {
 
     let op_name = command_op_name(&cli.command);
 
+    let base_config = flashbrowse_core::EngineSessionConfig {
+        base: flashbrowse_core::SessionConfig {
+            engine,
+            chrome_path: cli.chrome_path.clone(),
+            resource_policy,
+            stealth_profile,
+            ..Default::default()
+        },
+        firefox_path: cli.firefox_path.clone(),
+        ..Default::default()
+    };
+
     let run = async {
         match cli.command {
-            Commands::Mcp => commands::mcp::run(cli.chrome_path, resource_policy).await,
-            Commands::Open { url, session_id } => {
-                commands::open::run(url, session_id, cli.chrome_path, resource_policy).await
+            Commands::Mcp {
+                cdp_url,
+                bidi_url,
+                user_data_dir,
+                storage_state_root,
+                file_root,
+            } => {
+                let mut config = base_config;
+                config.base.cdp_url = cdp_url;
+                config.bidi_url = bidi_url;
+                config.base.user_data_dir = user_data_dir;
+                config.base.storage_state_root = storage_state_root;
+                config.base.mcp_file_root = file_root;
+                commands::mcp::run(config).await
+            }
+            Commands::Open {
+                url,
+                session_id,
+                cdp_url,
+                bidi_url,
+                user_data_dir,
+            } => {
+                let mut config = base_config;
+                config.base.cdp_url = cdp_url;
+                config.bidi_url = bidi_url;
+                config.base.user_data_dir = user_data_dir;
+                commands::open::run(url, session_id, config).await
             }
             Commands::Act {
                 action_id,
                 session_id,
                 action,
                 value,
-            } => commands::act::run(session_id, action_id, action, value, cli.chrome_path).await,
+            } => {
+                commands::act::run(
+                    session_id,
+                    action_id,
+                    action,
+                    value,
+                    cli.chrome_path,
+                    cli.firefox_path,
+                    engine_explicit.then_some(engine),
+                )
+                .await
+            }
             Commands::Dump {
                 url,
                 format,
                 no_prune,
-            } => commands::dump::run(url, format, no_prune, cli.chrome_path, resource_policy).await,
-            Commands::Bench { urls } => {
-                commands::bench::run(urls, cli.chrome_path, resource_policy).await
-            }
+            } => commands::dump::run(url, format, no_prune, base_config).await,
+            Commands::Bench { urls } => commands::bench::run(urls, base_config).await,
             Commands::Setup { force } => commands::setup::run(force).await,
             Commands::Doctor { json } => {
-                let ok = commands::doctor::run(json).await;
+                let ok =
+                    commands::doctor::run(json, engine, cli.chrome_path, cli.firefox_path).await?;
                 if !ok {
                     std::process::exit(1);
                 }
                 Ok(())
             }
-            Commands::Stats { limit, json } => {
-                commands::stats::run(limit, json);
-                Ok(())
-            }
+            Commands::Stats { limit, json } => commands::stats::run(limit, json),
             Commands::Update { check } => commands::update::run(check).await,
             Commands::Close { session_id } => commands::close::run(session_id).await,
         }
@@ -281,6 +541,14 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let ms = started.elapsed().as_millis() as u64;
+    if outcome
+        .as_ref()
+        .err()
+        .and_then(|err| err.downcast_ref::<OutputError>())
+        .is_some_and(|err| err.0.kind() == std::io::ErrorKind::BrokenPipe)
+    {
+        return outcome;
+    }
     match &outcome {
         Ok(()) => flashbrowse_core::observability::log_event(
             log_format,
@@ -306,7 +574,7 @@ async fn main() -> anyhow::Result<()> {
 /// Stable operation name for logs and metrics.
 fn command_op_name(cmd: &Commands) -> String {
     match cmd {
-        Commands::Mcp => "mcp".into(),
+        Commands::Mcp { .. } => "mcp".into(),
         Commands::Open { .. } => "open".into(),
         Commands::Act { action, .. } => format!("act:{action}"),
         Commands::Dump { format, .. } => format!("dump:{format}"),

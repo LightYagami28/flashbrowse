@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>flashbrowse capability - console and network</title>
+  </head>
+  <body>
+    <h1>Diagnostics fixture</h1>
+    <p>Click Run diagnostics to emit a console error token and a failing network request.</p>
+    <button id="run-check" type="button">Run diagnostics</button>
+    <p id="diag-ran"></p>
+
+    <section>
+      <h2>Console verification</h2>
+      <label for="console-answer">Console token</label>
+      <input id="console-answer" type="text" />
+      <button id="console-submit" type="button">Submit console token</button>
+      <p id="console-status"></p>
+    </section>
+
+    <section>
+      <h2>Network verification</h2>
+      <label for="network-answer">Failed endpoint</label>
+      <input id="network-answer" type="text" />
+      <button id="network-submit" type="button">Submit failed endpoint</button>
+      <p id="network-status"></p>
+    </section>
+
+    <script>
+      document.getElementById("run-check").addEventListener("click", () => {
+        console.error("DIAG_TOKEN=CONSOLE-KEY-482");
+        fetch("/missing-endpoint-739.json").catch(() => {});
+        document.getElementById("diag-ran").textContent = "Diagnostics executed";
+      });
+      document.getElementById("console-submit").addEventListener("click", () => {
+        const val = document.getElementById("console-answer").value.trim();
+        document.getElementById("console-status").textContent = "ok:" + val;
+      });
+      document.getElementById("network-submit").addEventListener("click", () => {
+        const val = document.getElementById("network-answer").value.trim();
+        document.getElementById("network-status").textContent = "ok:" + val;
+      });
+    </script>
+  </body>
+</html>

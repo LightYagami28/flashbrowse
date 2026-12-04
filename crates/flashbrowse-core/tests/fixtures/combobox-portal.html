@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Portal combobox</title></head>
+<body>
+  <button id="trigger" role="combobox" aria-haspopup="listbox" aria-expanded="false"
+          aria-controls="listbox">Choose a country</button>
+  <div id="listbox" role="listbox" hidden>
+    <div role="option" data-value="fr">France</div>
+    <div role="option" data-value="jp">Japan</div>
+    <div role="option" data-value="de" aria-disabled="true">Germany</div>
+    <div role="option" data-value="nl">Blue  Label</div>
+  </div>
+  <script>
+    const trigger = document.getElementById('trigger');
+    const listbox = document.getElementById('listbox');
+    window.__events = [];
+    trigger.addEventListener('click', function () {
+      if (listbox.hasAttribute('hidden')) {
+        listbox.removeAttribute('hidden');
+        trigger.setAttribute('aria-expanded', 'true');
+      } else {
+        listbox.setAttribute('hidden', '');
+        trigger.setAttribute('aria-expanded', 'false');
+      }
+    });
+    for (const option of listbox.querySelectorAll('[role="option"]')) {
+      option.addEventListener('click', function () {
+        if (option.getAttribute('aria-disabled') === 'true') return;
+        window.__selected = option.getAttribute('data-value');
+        trigger.textContent = option.textContent;
+        listbox.setAttribute('hidden', '');
+        trigger.setAttribute('aria-expanded', 'false');
+      });
+    }
+    // A real framework combobox closes on Escape; this one did not, which made
+    // the dismissal contract untestable.
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape') return;
+      if (listbox.hasAttribute('hidden')) return;
+      listbox.setAttribute('hidden', '');
+      trigger.setAttribute('aria-expanded', 'false');
+      window.__dismissed = true;
+    });
+  </script>
+</body>
+</html>

@@ -1,14 +1,46 @@
-//! Firefox WebDriver BiDi integration (milestone 3 groundwork).
+//! Firefox WebDriver BiDi driver for flashbrowse.
 //!
-//! Chromium sessions use `flashbrowse-cdp`. Firefox will attach over BiDi
-//! (`browsingContext.captureScreenshot`, navigation, input) once a full
-//! accessibility-tree snapshot exists or a DOM adapter feeds the compressor.
-//!
-//! This crate currently provides binary discovery and launch option types only.
+//! Spawns headless Firefox on `about:blank` with `--remote-debugging-port`,
+//! which is what starts the WebDriver BiDi endpoint on Firefox 141 and newer
+//! (the old `remote.active-protocols` preference is gone and is never set), and
+//! speaks native WebDriver BiDi JSON-RPC over WebSocket
+//! (`ws://127.0.0.1:<port>/session`) without `geckodriver`.
 
-mod launcher;
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::print_stderr,
+        clippy::print_stdout,
+        clippy::string_slice,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
 
-pub use launcher::{find_firefox, firefox_version, FirefoxLaunchOptions, FirefoxNotAvailable};
+#[cfg(all(not(test), panic = "abort"))]
+compile_error!("flashbrowse requires panic unwinding for panic recovery.");
 
-/// Experimental flag: tree parity on Firefox is not production-ready.
-pub const FIREFOX_EXPERIMENTAL: bool = true;
+pub mod error;
+pub mod events;
+pub mod launcher;
+pub mod protocol;
+pub mod runtime;
+pub mod transport;
+
+pub use error::{BidiError, FirefoxNotAvailable};
+pub use events::{BidiEvent, BidiEventEmitter, BidiEventObserver};
+pub use launcher::{
+    find_firefox, firefox_version, launch_connected_firefox, launch_firefox, parse_bidi_ws_url,
+    FirefoxLaunchOptions, FirefoxProcess,
+};
+pub use transport::BidiClient;
+
+/// Firefox WebDriver BiDi backend is implemented and available via `--engine firefox`.
+pub const FIREFOX_EXPERIMENTAL: bool = false;

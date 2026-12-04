@@ -27,7 +27,14 @@ impl AXValue {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Number(n)) => n.to_string(),
             Some(Value::Bool(b)) => b.to_string(),
-            Some(other) => other.to_string(),
+            Some(other) => {
+                if let Err(error) = crate::transport::validate_json_depth(other) {
+                    tracing::warn!(%error, "accessibility value is too deeply nested");
+                    return "[invalid accessibility value: JSON nesting exceeds the limit]"
+                        .to_string();
+                }
+                other.to_string()
+            }
         }
     }
 
@@ -129,13 +136,20 @@ impl AXNode {
 }
 
 /// Params for `Accessibility.getFullAXTree`.
+///
+/// `depth` caps tree depth and `frame_id` scopes the request to a child frame;
+/// both are the CDP parameter names. `max_depth` remains for source
+/// compatibility with earlier flashbrowse releases, but CDP has no such
+/// parameter and the field is never serialized.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetFullAXTreeParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub max_depth: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
 }
 
 /// Response of `Accessibility.getFullAXTree`.
@@ -157,4 +171,38 @@ pub async fn get_full_ax_tree(
             &GetFullAXTreeParams::default(),
         )
         .await
+}
+
+/// `Accessibility.getFullAXTree` scoped to a specific child `frameId`.
+pub async fn get_full_ax_tree_for_frame(
+    client: &CdpClient,
+    session_id: &str,
+    frame_id: &str,
+) -> Result<GetFullAXTreeResponse, CdpError> {
+    client
+        .send_typed(
+            Some(session_id),
+            "Accessibility.getFullAXTree",
+            &GetFullAXTreeParams {
+                frame_id: Some(frame_id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn deeply_nested_accessibility_value_does_not_overflow() {
+        let deep = (0..10_000).fold(serde_json::Value::Null, |value, _| {
+            serde_json::Value::Array(vec![value])
+        });
+        let mut value = super::AXValue {
+            type_: None,
+            value: Some(deep),
+        };
+        assert!(value.as_text().contains("JSON nesting exceeds"));
+        super::super::super::transport::drop_json_iteratively(value.value.take().unwrap());
+    }
 }

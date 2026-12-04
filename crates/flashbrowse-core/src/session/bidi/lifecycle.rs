@@ -1,0 +1,1047 @@
+use super::*;
+
+impl BidiSession {
+    pub(in crate::session) async fn launch(config: EngineSessionConfig) -> Result<Self, CoreError> {
+        config.validate_engine()?;
+        if let Some(endpoint) = config.bidi_url.as_deref() {
+            return Self::attach(endpoint.to_string(), None, &config).await;
+        }
+        let (firefox, client) = flashbrowse_bidi::launch_connected_firefox(FirefoxLaunchOptions {
+            firefox_path: config.firefox_path.clone(),
+            headless: true,
+            remote_debugging_port: 0,
+            user_data_dir: config.user_data_dir.clone(),
+            persistent: config.persistent,
+            extra_args: config.extra_args.clone(),
+        })
+        .await?;
+        let ws_url = firefox.ws_url().to_string();
+        let client = Arc::new(client);
+        Self::setup_session(Some(firefox), client, ws_url, None, None, &config, true).await
+    }
+
+    pub(in crate::session) async fn attach(
+        ws_url: String,
+        target_id: Option<String>,
+        config: &EngineSessionConfig,
+    ) -> Result<Self, CoreError> {
+        Self::attach_with_target_url(ws_url, target_id, None, config).await
+    }
+
+    pub(in crate::session) async fn attach_with_target_url(
+        ws_url: String,
+        target_id: Option<String>,
+        expected_url: Option<String>,
+        config: &EngineSessionConfig,
+    ) -> Result<Self, CoreError> {
+        config.validate_engine()?;
+        let normalized_ws = if ws_url.trim_end_matches('/').ends_with("/session") {
+            ws_url
+        } else {
+            format!("{}/session", ws_url.trim_end_matches('/'))
+        };
+        let client = Arc::new(BidiClient::connect(&normalized_ws).await?);
+        Self::setup_session(
+            None,
+            client,
+            normalized_ws,
+            target_id,
+            expected_url,
+            config,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn setup_session(
+        firefox: Option<FirefoxProcess>,
+        client: Arc<BidiClient>,
+        ws_url: String,
+        target_context: Option<String>,
+        expected_target_url: Option<String>,
+        config: &EngineSessionConfig,
+        is_fresh_launch: bool,
+    ) -> Result<Self, CoreError> {
+        let mut new_session = None;
+        for attempt in 0..5u32 {
+            match new_session_with_cleanup(client.clone()).await {
+                Ok((res, guard)) => {
+                    new_session = Some((res, guard));
+                    break;
+                }
+                Err(err)
+                    if attempt < 4
+                        && err
+                            .to_string()
+                            .contains("Maximum number of active sessions") =>
+                {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                Err(err) => {
+                    if let Some(mut ff) = firefox {
+                        ff.shutdown().await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let (new_sess, mut cleanup) = match new_session {
+            Some(session) => session,
+            None => {
+                if let Some(mut ff) = firefox {
+                    ff.shutdown().await;
+                }
+                return Err(CoreError::NavigationFailed(
+                    "could not start Firefox WebDriver BiDi session".into(),
+                ));
+            }
+        };
+
+        let result = async {
+            let bidi_session_id = new_sess.session_id.clone();
+            let default_ua = new_sess
+                .capabilities
+                .get("userAgent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let (context_id, target_user_context) = if let Some(ctx) = target_context {
+                let tree = browsing_context::get_tree(&client, None, Some(0)).await?;
+                let found = resolve_attach_context(&tree, &ctx, expected_target_url.as_deref())?;
+                (found.context.clone(), found.user_context.clone())
+            } else {
+                let tree = browsing_context::get_tree(&client, None, Some(0)).await?;
+                if let Some(first) = tree.into_iter().next() {
+                    (first.context, first.user_context)
+                } else {
+                    let ctx = browsing_context::create(&client, "tab", None, None).await?;
+                    (ctx, None)
+                }
+            };
+
+            let mut sess = Self::build_on_client(BuildClientParams {
+                firefox,
+                client,
+                ws_url,
+                bidi_session_id,
+                context_id,
+                target_user_context,
+                owned_user_context: None,
+                default_ua,
+                config,
+                set_default_viewport: is_fresh_launch,
+            })
+            .await?;
+
+            if !is_fresh_launch {
+                sess.wait_for_popup_settle().await?;
+                sess.refresh_title_url().await;
+                sess.rebuild_tree().await?;
+            }
+            Ok(sess)
+        }
+        .await;
+
+        match result {
+            Ok(sess) => {
+                cleanup.disarm();
+                Ok(sess)
+            }
+            Err(error) => {
+                cleanup.end().await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn build_on_client(params: BuildClientParams<'_>) -> Result<Self, CoreError> {
+        let BuildClientParams {
+            firefox,
+            client,
+            ws_url,
+            bidi_session_id,
+            context_id,
+            target_user_context,
+            owned_user_context,
+            default_ua,
+            config,
+            set_default_viewport,
+        } = params;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
+
+        let download_dir = download_directory(config);
+        std::fs::create_dir_all(&download_dir).map_err(|error| {
+            CoreError::NavigationFailed(format!("cannot create download directory: {error}"))
+        })?;
+        let scoped_user_contexts = target_user_context.as_deref().map(|context| [context]);
+        let user_contexts = scoped_user_contexts
+            .as_ref()
+            .map(|contexts| contexts.as_slice());
+        let _ =
+            browser::set_download_behavior(&client, &download_dir.to_string_lossy(), user_contexts)
+                .await;
+
+        let _ = network::add_data_collector(&client, 1_048_576, user_contexts).await;
+
+        // Local state first: none of this talks to the browser.
+        let intercept = BidiInterceptController::new(client.clone(), context_id.clone());
+        let net = BidiNetActivity::new();
+        let console_entries: Arc<Mutex<VecDeque<ConsoleEntry>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let network_entries: Arc<Mutex<VecDeque<NetworkEntry>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let dialog_state = Arc::new(Mutex::new(DialogState {
+            policy: config.dialog_policy,
+            ..DialogState::default()
+        }));
+        let downloads: DownloadTracker = Arc::default();
+        let popups = BidiPopupTracker::default();
+
+        // Then the local receivers, BEFORE the event stream is switched on. A
+        // broadcast channel only delivers events emitted after `subscribe`, so
+        // registering them after `session::subscribe` silently dropped whatever
+        // the browser emitted while setup was still running: a console entry, a
+        // child context, a dialog, or a blocked request that nothing would ever
+        // answer. The Chrome path subscribes before navigating for the same
+        // reason (see `session/navigation.rs`).
+        install_bidi_observers(ObserverSetup {
+            client: &client,
+            context_id: context_id.clone(),
+            intercept: intercept.clone(),
+            net: net.clone(),
+            console_entries: console_entries.clone(),
+            network_entries: network_entries.clone(),
+            dialog_state: dialog_state.clone(),
+            downloads: downloads.clone(),
+            popups: popups.clone(),
+            stop: stop_rx,
+        });
+
+        // Invariant: the receivers above exist before the stream is switched on.
+        // Debug builds (which is what the tests run) turn a reordering of this
+        // function into a failure instead of silently dropped events.
+        debug_assert!(
+            client.events().has_subscriber("network.beforeRequestSent")
+                && client.events().has_subscriber("log.entryAdded")
+                && client
+                    .events()
+                    .has_subscriber("browsingContext.contextCreated"),
+            "BiDi local receivers must exist before the event stream is enabled"
+        );
+
+        session::subscribe(
+            &client,
+            &[
+                "log.entryAdded",
+                "network.beforeRequestSent",
+                "network.responseCompleted",
+                "network.fetchError",
+                "browsingContext.userPromptOpened",
+                "browsingContext.contextCreated",
+                "browsingContext.downloadWillBegin",
+                "browsingContext.downloadEnd",
+                "browsingContext.domContentLoaded",
+                "browsingContext.load",
+            ],
+            None,
+        )
+        .await?;
+
+        if set_default_viewport {
+            let _ =
+                browsing_context::set_viewport(&client, &context_id, Some((1280, 800)), Some(1.0))
+                    .await;
+        }
+
+        let stealth_body = stealth_script(config.stealth_profile);
+        let preload_stealth = format!("() => {{ {stealth_body} }}");
+        script::add_preload_script(&client, &preload_stealth, Some(&[context_id.as_str()])).await?;
+
+        // Must be installed before any page script runs, otherwise a closed
+        // shadow root is already unreachable by the time the AX walk runs.
+        // Registered for the whole session rather than this context: a popup or
+        // a tab opened later needs the hook too, and the wrapper is idempotent.
+        // A document that had already loaded before this preload existed (an
+        // attach to an older persistent session, an adopted popup) keeps its
+        // closed roots invisible until its next navigation.
+        let preload_closed_shadow = format!("() => {{ {BIDI_CLOSED_SHADOW_PRELOAD} }}");
+        script::add_preload_script(&client, &preload_closed_shadow, None).await?;
+
+        if settle_shadow_enabled() {
+            let preload_diag = format!("() => {{ {SETTLE_DIAGNOSTICS_SCRIPT} }}");
+            let _ =
+                script::add_preload_script(&client, &preload_diag, Some(&[context_id.as_str()]))
+                    .await;
+        }
+
+        if config.stealth_profile == StealthProfile::Windows {
+            let win_ua = rewrite_firefox_windows_ua(&default_ua);
+            let _ = emulation::set_user_agent_override(
+                &client,
+                Some(&[context_id.as_str()]),
+                Some(&win_ua),
+            )
+            .await;
+        }
+
+        // Last, because this is what starts producing
+        // `network.beforeRequestSent` for blocked requests: the receiver that
+        // answers them is live by now, so no blocked request can be stranded.
+        intercept
+            .set_blocklist(blocked_patterns(config.resource_policy))
+            .await?;
+
+        let driver = BiDiDriver::new(client.clone(), context_id.clone(), intercept.clone());
+
+        Ok(Self {
+            firefox,
+            ws_url,
+            client,
+            bidi_session_id,
+            context_id,
+            target_user_context,
+            owned_user_context,
+            resource_policy: config.resource_policy,
+            intercept,
+            faithful_render_lock: Arc::new(tokio::sync::Mutex::new(())),
+            faithful_render_restore_needed: Arc::new(AtomicBool::new(false)),
+            driver,
+            net,
+            action_map: ActionMap::new(),
+            action_labels: ActionLabels::new(),
+            title: String::new(),
+            url: String::new(),
+            last_tree: String::new(),
+            last_settle: None,
+            dialog_state,
+            downloads,
+            download_dir,
+            popups,
+            console_entries,
+            network_entries,
+            extra_headers: HashMap::new(),
+            _stop_tx: stop_tx,
+        })
+    }
+
+    pub(in crate::session) fn pid(&self) -> Option<u32> {
+        self.firefox.as_ref().and_then(|f| f.pid())
+    }
+
+    pub(in crate::session) fn user_data_dir(&self) -> Option<&PathBuf> {
+        self.firefox.as_ref().map(|f| f.user_data_dir())
+    }
+
+    pub(in crate::session) fn detached_metadata(&self) -> EngineDetachedSession {
+        EngineDetachedSession {
+            engine: BrowserEngine::Firefox,
+            browser_ws_url: self.ws_url.clone(),
+            target_id: self.context_id.clone(),
+            pid: self.pid().unwrap_or(0),
+            user_data_dir: self.user_data_dir().cloned().unwrap_or_default(),
+            resource_policy: self.resource_policy,
+        }
+    }
+
+    /// Gracefully end the WebDriver BiDi session before detaching Firefox so
+    /// subsequent CLI processes can call `session.new` and re-attach.
+    pub(in crate::session) async fn detach_async(
+        mut self,
+    ) -> Result<EngineDetachedSession, CoreError> {
+        let metadata = self.detached_metadata();
+        if let Err(error) = session::end(&self.client).await {
+            self.client.shutdown();
+            return Err(error.into());
+        }
+        if let Some(ff) = self.firefox.take() {
+            if let Some((child, _dir)) = ff.detach() {
+                std::mem::forget(child);
+            }
+        }
+        self.client.shutdown();
+        Ok(metadata)
+    }
+
+    pub(in crate::session) async fn shutdown(mut self) {
+        if self.firefox.is_none() {
+            if let Some(uc) = self.owned_user_context.take() {
+                let mut cleanup = BidiContextCleanup::new(self.client.clone(), uc);
+                if let Err(error) = cleanup.dispose().await {
+                    tracing::warn!(target: "flashbrowse_core::session", %error, "Firefox userContext disposal failed");
+                }
+                return;
+            }
+            // Attached (non-owned) session: end BiDi session without terminating Firefox.
+            let _ = session::end(&self.client).await;
+            self.client.shutdown();
+            return;
+        }
+        let _ = session::end(&self.client).await;
+        self.client.shutdown();
+        if let Some(mut ff) = self.firefox.take() {
+            ff.shutdown().await;
+        }
+    }
+
+    pub(in crate::session) async fn close_isolated_context(mut self) -> Result<(), CoreError> {
+        let Some(uc) = self.owned_user_context.take() else {
+            self.shutdown().await;
+            return Ok(());
+        };
+        let mut cleanup = BidiContextCleanup::new(self.client.clone(), uc);
+        cleanup.dispose().await?;
+        Ok(())
+    }
+}
+
+async fn new_session_with_cleanup(
+    client: Arc<BidiClient>,
+) -> Result<(session::NewSessionResult, BidiSessionEndGuard), CoreError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let operation_client = client.clone();
+    flashbrowse_bidi::runtime::spawn(async move {
+        let result = session::new(&operation_client).await.map(|new_session| {
+            (
+                new_session,
+                BidiSessionEndGuard::new(operation_client.clone()),
+            )
+        });
+        // If setup was cancelled while session.new was in flight, sending
+        // fails and dropping the returned guard schedules session.end.
+        let _ = tx.send(result);
+    })?;
+    rx.await
+        .map_err(|_| {
+            CoreError::NavigationFailed("Firefox BiDi session creation was cancelled".into())
+        })?
+        .map_err(CoreError::from)
+}
+
+struct BidiSessionEndGuard {
+    client: Arc<BidiClient>,
+    armed: bool,
+}
+
+impl BidiSessionEndGuard {
+    fn new(client: Arc<BidiClient>) -> Self {
+        Self {
+            client,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn end(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Err(error) = session::end(&self.client).await {
+            tracing::warn!(target: "flashbrowse_core::session", %error, "Firefox BiDi session setup cleanup failed");
+        }
+        self.client.shutdown();
+    }
+}
+
+impl Drop for BidiSessionEndGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let client = self.client.clone();
+        let fallback = client.clone();
+        let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flashbrowse_bidi::runtime::spawn(async move {
+                if let Err(error) = session::end(&client).await {
+                    tracing::warn!(target: "flashbrowse_core::session", %error, "Firefox BiDi session cancellation cleanup failed");
+                }
+                client.shutdown();
+            })
+        }));
+        if !matches!(scheduled, Ok(Ok(_))) {
+            fallback.shutdown();
+        }
+    }
+}
+
+fn resolve_attach_context<'a>(
+    contexts: &'a [browsing_context::ContextInfo],
+    context_id: &str,
+    expected_url: Option<&str>,
+) -> Result<&'a browsing_context::ContextInfo, CoreError> {
+    if let Some(context) = contexts
+        .iter()
+        .find(|context| context.parent.is_none() && context.context == context_id)
+    {
+        return Ok(context);
+    }
+
+    let Some(expected_url) = expected_url else {
+        return Err(CoreError::NavigationFailed(format!(
+            "Firefox browsing context {context_id} changed and no expected URL was stored"
+        )));
+    };
+    let mut matches = contexts
+        .iter()
+        .filter(|context| context.parent.is_none() && context.url == expected_url);
+    let Some(context) = matches.next() else {
+        return Err(CoreError::NavigationFailed(format!(
+            "Firefox browsing context {context_id} changed and no tab matches stored URL {expected_url:?}"
+        )));
+    };
+    if matches.next().is_some() {
+        return Err(CoreError::NavigationFailed(format!(
+            "Firefox browsing context {context_id} changed and multiple tabs match stored URL {expected_url:?}"
+        )));
+    }
+    Ok(context)
+}
+
+fn rewrite_firefox_windows_ua(raw_ua: &str) -> String {
+    if let Some((prefix, suffix)) = raw_ua.split_once("Mozilla/5.0 (") {
+        if let Some((_, tail)) = suffix.split_once(')') {
+            return format!("{prefix}Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0){tail}");
+        }
+    }
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0".to_string()
+}
+
+pub(super) struct BuildClientParams<'a> {
+    pub(super) firefox: Option<FirefoxProcess>,
+    pub(super) client: Arc<BidiClient>,
+    pub(super) ws_url: String,
+    pub(super) bidi_session_id: String,
+    pub(super) context_id: String,
+    pub(super) target_user_context: Option<String>,
+    pub(super) owned_user_context: Option<String>,
+    pub(super) default_ua: String,
+    pub(super) config: &'a EngineSessionConfig,
+    pub(super) set_default_viewport: bool,
+}
+
+struct ObserverSetup<'a> {
+    client: &'a Arc<BidiClient>,
+    context_id: String,
+    intercept: BidiInterceptController,
+    net: BidiNetActivity,
+    console_entries: Arc<Mutex<VecDeque<ConsoleEntry>>>,
+    network_entries: Arc<Mutex<VecDeque<NetworkEntry>>>,
+    dialog_state: Arc<Mutex<DialogState>>,
+    downloads: DownloadTracker,
+    popups: BidiPopupTracker,
+    stop: tokio::sync::watch::Receiver<()>,
+}
+
+fn install_bidi_observers(setup: ObserverSetup<'_>) {
+    let ObserverSetup {
+        client,
+        context_id,
+        intercept,
+        net,
+        console_entries,
+        network_entries,
+        dialog_state,
+        downloads,
+        popups,
+        stop,
+    } = setup;
+    let tracked_contexts = Arc::new(std::sync::RwLock::new(HashSet::from([context_id.clone()])));
+
+    // Track child frames (e.g. same-origin/cross-origin iframes) belonging to this tab.
+    {
+        let mut rx = client.events().subscribe("browsingContext.contextCreated");
+        let mut s = stop.clone();
+        let tracked = tracked_contexts.clone();
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx, &mut s).await {
+                let Some(ctx) = ev.get("context").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(parent) = ev.get("parent").and_then(Value::as_str) {
+                    if let Ok(mut set) = tracked.write() {
+                        if set.contains(parent) {
+                            set.insert(ctx.to_string());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Console logs
+    {
+        let mut rx = client.events().subscribe("log.entryAdded");
+        let mut s = stop.clone();
+        let tracked = tracked_contexts.clone();
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx, &mut s).await {
+                if let Some(ev_ctx) = ev
+                    .get("source")
+                    .and_then(|src| src.get("context"))
+                    .and_then(Value::as_str)
+                {
+                    if tracked
+                        .read()
+                        .map(|set| !set.contains(ev_ctx))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
+                let kind = ev.get("type").and_then(Value::as_str).unwrap_or("console");
+                let raw_level = ev.get("level").and_then(Value::as_str).unwrap_or("info");
+                let level = if kind == "javascript" && raw_level == "error" {
+                    "exception".to_string()
+                } else {
+                    match ev.get("method").and_then(Value::as_str) {
+                        Some("warn") => "warn".to_string(),
+                        Some("error") => "error".to_string(),
+                        Some("info") => "info".to_string(),
+                        Some("debug") => "debug".to_string(),
+                        _ => raw_level.to_string(),
+                    }
+                };
+                let text = ev
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let frame = ev
+                    .get("stackTrace")
+                    .and_then(|st| st.get("callFrames"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first());
+                let url = frame
+                    .and_then(|f| f.get("url"))
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string);
+                let line = frame
+                    .and_then(|f| f.get("lineNumber"))
+                    .and_then(Value::as_i64);
+                push_bounded(
+                    &console_entries,
+                    ConsoleEntry {
+                        level,
+                        text,
+                        url,
+                        line,
+                    },
+                );
+            }
+        });
+    }
+
+    // Network beforeRequestSent (+ intercept fulfillment/blocking)
+    {
+        let mut rx = client.events().subscribe("network.beforeRequestSent");
+        let mut s = stop.clone();
+        let tracked = tracked_contexts.clone();
+        let c = client.clone();
+        let net_c = net.clone();
+        let log_entries = network_entries.clone();
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx, &mut s).await {
+                let Some(ev_ctx) = ev.get("context").and_then(Value::as_str) else {
+                    continue;
+                };
+                if tracked
+                    .read()
+                    .map(|set| !set.contains(ev_ctx))
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                let req = ev.get("request");
+                let req_id = req
+                    .and_then(|r| r.get("request"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let url = req
+                    .and_then(|r| r.get("url"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let method = req
+                    .and_then(|r| r.get("method"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET");
+                if !url.contains("/favicon.ico") {
+                    net_c.start();
+                }
+                if !req_id.is_empty() {
+                    let resource_type = req
+                        .and_then(|r| r.get("destination"))
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_string);
+                    push_bounded(
+                        &log_entries,
+                        NetworkEntry {
+                            request_id: req_id.to_string(),
+                            url: url.to_string(),
+                            method: method.to_string(),
+                            resource_type,
+                            status: None,
+                            failed: false,
+                            error_text: None,
+                        },
+                    );
+                }
+                if ev.get("isBlocked").and_then(Value::as_bool) == Some(true) {
+                    let ic = intercept.clone();
+                    let cl = c.clone();
+                    let ev_clone = ev.clone();
+                    let _ = flashbrowse_bidi::runtime::spawn(async move {
+                        handle_blocked_request(&ic, &cl, &ev_clone).await;
+                    });
+                }
+            }
+        });
+    }
+
+    // Network responseCompleted
+    {
+        let mut rx = client.events().subscribe("network.responseCompleted");
+        let mut s = stop.clone();
+        let tracked = tracked_contexts.clone();
+        let net_c = net.clone();
+        let log_entries = network_entries.clone();
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx, &mut s).await {
+                let Some(ev_ctx) = ev.get("context").and_then(Value::as_str) else {
+                    continue;
+                };
+                if tracked
+                    .read()
+                    .map(|set| !set.contains(ev_ctx))
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                net_c.finish();
+                let Some(req_id) = ev
+                    .get("request")
+                    .and_then(|r| r.get("request"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                if let Some(status) = ev
+                    .get("response")
+                    .and_then(|r| r.get("status"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok())
+                {
+                    if let Ok(mut guard) = log_entries.lock() {
+                        if let Some(entry) = guard.iter_mut().rev().find(|e| e.request_id == req_id)
+                        {
+                            entry.status = Some(status);
+                            entry.failed |= status >= 400;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Network fetchError
+    {
+        let mut rx = client.events().subscribe("network.fetchError");
+        let mut s = stop.clone();
+        let tracked = tracked_contexts.clone();
+        let net_c = net;
+        let log_entries = network_entries;
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx, &mut s).await {
+                let Some(ev_ctx) = ev.get("context").and_then(Value::as_str) else {
+                    continue;
+                };
+                if tracked
+                    .read()
+                    .map(|set| !set.contains(ev_ctx))
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                net_c.finish();
+                let Some(req_id) = ev
+                    .get("request")
+                    .and_then(|r| r.get("request"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let error_text = ev
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("net::ERR_FAILED")
+                    .to_string();
+                if let Ok(mut guard) = log_entries.lock() {
+                    if let Some(entry) = guard.iter_mut().rev().find(|e| e.request_id == req_id) {
+                        entry.failed = true;
+                        entry.error_text = Some(error_text);
+                    }
+                }
+            }
+        });
+    }
+
+    // Dialog / userPromptOpened
+    {
+        let mut rx = client
+            .events()
+            .subscribe("browsingContext.userPromptOpened");
+        let mut s = stop.clone();
+        let ctx = context_id.clone();
+        let cl = client.clone();
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx, &mut s).await {
+                if ev.get("context").and_then(Value::as_str) != Some(ctx.as_str()) {
+                    continue;
+                }
+                let dialog_type = ev
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("alert")
+                    .to_string();
+                let message = ev
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let (accepted, prompt_text) = {
+                    let Ok(mut state) = dialog_state.lock() else {
+                        continue;
+                    };
+                    match state.override_decision.take() {
+                        Some(decision) => decision,
+                        None => match state.policy {
+                            DialogPolicy::SafeDefault => (dialog_type == "alert", None),
+                            DialogPolicy::AcceptAll => (true, None),
+                            DialogPolicy::DismissAll => (false, None),
+                        },
+                    }
+                };
+                match browsing_context::handle_user_prompt(
+                    &cl,
+                    &ctx,
+                    accepted,
+                    prompt_text.as_deref(),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if let Ok(mut state) = dialog_state.lock() {
+                            state.last_dialog = Some(DialogInfo {
+                                dialog_type,
+                                message,
+                                accepted,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to resolve Firefox JavaScript dialog");
+                    }
+                }
+            }
+        });
+    }
+
+    // Popups (browsingContext.contextCreated with originalOpener)
+    {
+        let mut rx = client.events().subscribe("browsingContext.contextCreated");
+        let mut s = stop.clone();
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx, &mut s).await {
+                let Some(ctx) = ev.get("context").and_then(Value::as_str) else {
+                    continue;
+                };
+                let opener = ev
+                    .get("originalOpener")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if opener.is_none() {
+                    continue;
+                }
+                popups.record(TargetInfo {
+                    target_id: ctx.to_string(),
+                    kind: "page".to_string(),
+                    url: ev
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    title: String::new(),
+                    opener_id: opener,
+                    browser_context_id: ev
+                        .get("userContext")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
+            }
+        });
+    }
+
+    // Downloads
+    {
+        let mut rx_begin = client
+            .events()
+            .subscribe("browsingContext.downloadWillBegin");
+        let mut s_begin = stop.clone();
+        let d_begin = downloads.clone();
+        let tracked_begin = tracked_contexts.clone();
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx_begin, &mut s_begin).await {
+                if !download_event_is_tracked(&ev, &tracked_begin) {
+                    continue;
+                }
+                let guid = ev
+                    .get("navigation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("dl")
+                    .to_string();
+                if let Ok(mut map) = d_begin.lock() {
+                    map.insert(
+                        guid.clone(),
+                        DownloadInfo {
+                            guid,
+                            url: ev
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            suggested_filename: ev
+                                .get("suggestedFilename")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            // WebDriver BiDi has no download progress event:
+                            // `downloadWillBegin` carries no byte counts and
+                            // `downloadEnd` only reports a status. The zeros
+                            // are therefore "unknown", not "nothing received";
+                            // docs/usage.md says so for `--engine firefox`.
+                            received_bytes: 0.0,
+                            total_bytes: 0.0,
+                            state: "inProgress".to_string(),
+                        },
+                    );
+                }
+            }
+        });
+
+        let mut rx_end = client.events().subscribe("browsingContext.downloadEnd");
+        let mut s_end = stop;
+        let tracked_end = tracked_contexts;
+        spawn_bidi_supervised(client, async move {
+            while let Some(ev) = bidi_recv_until_stop(&mut rx_end, &mut s_end).await {
+                if !download_event_is_tracked(&ev, &tracked_end) {
+                    continue;
+                }
+                let guid = ev.get("navigation").and_then(Value::as_str).unwrap_or("dl");
+                let status = ev
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("complete");
+                if let Ok(mut map) = downloads.lock() {
+                    if let Some(info) = map.get_mut(guid) {
+                        info.state = if status == "complete" {
+                            "completed".to_string()
+                        } else {
+                            status.to_string()
+                        };
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn download_event_is_tracked(
+    event: &Value,
+    tracked_contexts: &std::sync::RwLock<HashSet<String>>,
+) -> bool {
+    event
+        .get("context")
+        .and_then(Value::as_str)
+        .is_some_and(|context| {
+            tracked_contexts
+                .read()
+                .map(|tracked| tracked.contains(context))
+                .unwrap_or(false)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{download_event_is_tracked, resolve_attach_context};
+    use crate::session::bidi::browsing_context::ContextInfo;
+    use std::collections::HashSet;
+
+    fn context(id: &str, url: &str) -> ContextInfo {
+        ContextInfo {
+            context: id.to_string(),
+            url: url.to_string(),
+            user_context: Some("default".to_string()),
+            original_opener: None,
+            parent: None,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn attach_prefers_a_live_context_id() {
+        let contexts = vec![context("current", "https://current.example/")];
+        let selected = resolve_attach_context(&contexts, "current", Some("https://other.example/"))
+            .expect("exact context should win");
+        assert_eq!(selected.context, "current");
+    }
+
+    #[test]
+    fn changed_context_id_requires_one_exact_url_match() {
+        let contexts = vec![
+            context("other", "https://other.example/"),
+            context("wanted", "https://wanted.example/"),
+        ];
+        let selected =
+            resolve_attach_context(&contexts, "expired", Some("https://wanted.example/"))
+                .expect("unique URL should identify the persisted tab");
+        assert_eq!(selected.context, "wanted");
+    }
+
+    #[test]
+    fn changed_context_id_never_falls_back_to_an_unrelated_or_ambiguous_tab() {
+        let contexts = vec![
+            context("first", "https://same.example/"),
+            context("second", "https://same.example/"),
+        ];
+        assert!(resolve_attach_context(&contexts, "expired", None).is_err());
+        assert!(
+            resolve_attach_context(&contexts, "expired", Some("https://missing.example/")).is_err()
+        );
+        assert!(
+            resolve_attach_context(&contexts, "expired", Some("https://same.example/")).is_err()
+        );
+    }
+
+    #[test]
+    fn download_events_are_scoped_to_the_session_contexts() {
+        let tracked = std::sync::RwLock::new(HashSet::from(["tab-a".to_string()]));
+        assert!(download_event_is_tracked(
+            &serde_json::json!({"context": "tab-a", "url": "https://a.example/file"}),
+            &tracked
+        ));
+        assert!(!download_event_is_tracked(
+            &serde_json::json!({"context": "tab-b", "url": "https://b.example/file"}),
+            &tracked
+        ));
+        assert!(!download_event_is_tracked(
+            &serde_json::json!({"url": "https://unknown.example/file"}),
+            &tracked
+        ));
+    }
+}

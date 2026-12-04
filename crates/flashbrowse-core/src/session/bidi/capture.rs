@@ -1,0 +1,547 @@
+use super::*;
+use flashbrowse_cdp::protocol::{fetch, page};
+
+impl BidiSession {
+    pub(in crate::session) async fn wait_for_capture_restoration(&self) -> Result<(), CoreError> {
+        let _guard = self.lock_faithful_render().await?;
+        Ok(())
+    }
+
+    pub(in crate::session) async fn extract_markdown(&self) -> Result<String, CoreError> {
+        match self.driver.evaluate(EXTRACT_SCRIPT).await? {
+            Value::String(s) => Ok(s),
+            Value::Object(obj) => {
+                if let Some(Value::String(md)) = obj.get("markdown") {
+                    Ok(md.clone())
+                } else {
+                    Ok(serde_json::to_string(&Value::Object(obj))?)
+                }
+            }
+            Value::Null => Ok(String::new()),
+            other => Ok(other.to_string()),
+        }
+    }
+
+    pub(in crate::session) async fn screenshot(
+        &self,
+        opts: ScreenshotOptions,
+    ) -> Result<String, CoreError> {
+        let (png, _) = self.capture_png(opts).await?;
+        Ok(png)
+    }
+
+    /// Capture a screenshot and draw a numbered tag for every action ID that
+    /// intersects the captured region.
+    ///
+    /// The labels are composited after capture, so the page is never mutated.
+    pub(in crate::session) async fn screenshot_marked(
+        &self,
+        opts: ScreenshotOptions,
+    ) -> Result<crate::marks::MarkedScreenshot, CoreError> {
+        let transform_opts = opts.clone();
+        let (png, clip) = self.capture_png(opts).await?;
+        let (marks, omitted) = self.collect_mark_boxes().await?;
+        let transform = self.mark_transform(&transform_opts, clip.as_ref()).await?;
+        let mut marked =
+            crate::marks::composite(&png, &marks, transform).map_err(CoreError::MarksFailed)?;
+        marked.omitted = omitted;
+        Ok(marked)
+    }
+
+    /// Capture the PNG and report the clip that produced it.
+    async fn capture_png(
+        &self,
+        opts: ScreenshotOptions,
+    ) -> Result<(String, Option<page::Viewport>), CoreError> {
+        if let Some(action_id) = opts.action_id {
+            if !self.action_map.contains_key(&action_id) {
+                return Err(CoreError::ActionNotFound(action_id));
+            }
+        }
+        let capture_lock = self.lock_faithful_render().await?;
+        let restore_on_drop = self.resource_policy != ResourcePolicy::FullRender;
+        if restore_on_drop {
+            self.faithful_render_restore_needed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let mut guard = BidiFaithfulRenderGuard {
+            intercept: self.intercept.clone(),
+            resource_policy: self.resource_policy,
+            restore_needed: Arc::clone(&self.faithful_render_restore_needed),
+            capture_lock: Some(capture_lock),
+            armed: restore_on_drop,
+        };
+        let prepare = self
+            .prepare_for_faithful_render(
+                opts.prepare_lazy_content && opts.action_id.is_none(),
+                opts.timeout_ms,
+            )
+            .await;
+        if let Err(error) = prepare {
+            if let Err(restore_error) = self.restore_resource_policy().await {
+                return Err(CoreError::NavigationFailed(format!(
+                    "screenshot preparation failed: {error}; resource policy restoration failed: {restore_error}"
+                )));
+            }
+            guard.armed = false;
+            return Err(error);
+        }
+
+        let clip = if let Some(action_id) = opts.action_id {
+            let backend = *self
+                .action_map
+                .get(&action_id)
+                .ok_or(CoreError::ActionNotFound(action_id))?;
+            // BiDi clips are viewport relative and must intersect the visible
+            // viewport, so this path scrolls the element into view first.
+            let (_, _, left, top, width, height) = self
+                .resolve_backend_rect(backend)
+                .await
+                .map_err(|_| CoreError::NoBoxModel(action_id))?;
+            Some(page::Viewport {
+                x: left.max(0.0),
+                y: top.max(0.0),
+                width: width.max(1.0),
+                height: height.max(1.0),
+                scale: 1.0,
+            })
+        } else {
+            None
+        };
+
+        let capture_res = self
+            .driver
+            .capture_screenshot_clipped(opts.full_page && clip.is_none(), clip.clone())
+            .await;
+        self.restore_resource_policy().await?;
+        guard.armed = false;
+        Ok((capture_res?, clip))
+    }
+
+    /// Offset of the viewport inside the document, in CSS pixels.
+    async fn visual_viewport_offset(&self) -> Result<(f64, f64), CoreError> {
+        let value = self
+            .driver
+            .evaluate("({ x: window.scrollX || 0, y: window.scrollY || 0 })")
+            .await?;
+        let x = value.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let y = value.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        Ok((x, y))
+    }
+
+    /// Device pixel ratio the capture will be rendered at.
+    async fn device_pixel_ratio(&self) -> Result<f64, CoreError> {
+        let value = self.driver.evaluate("window.devicePixelRatio || 1").await?;
+        let ratio = value.as_f64().unwrap_or(1.0);
+        if ratio.is_finite() && ratio > 0.0 {
+            Ok(ratio)
+        } else {
+            Ok(1.0)
+        }
+    }
+
+    /// Where the captured image starts in document CSS pixels, and its scale.
+    async fn mark_transform(
+        &self,
+        opts: &ScreenshotOptions,
+        clip: Option<&page::Viewport>,
+    ) -> Result<crate::marks::MarkTransform, CoreError> {
+        let ratio = self.device_pixel_ratio().await?;
+        let (page_x, page_y) = self.visual_viewport_offset().await?;
+        let (origin_x, origin_y, scale) = match clip {
+            // A BiDi clip box is viewport relative, so its document origin is
+            // the box plus the current scroll offset.
+            Some(viewport) => (
+                viewport.x + page_x,
+                viewport.y + page_y,
+                ratio * viewport.scale,
+            ),
+            None if opts.full_page => (0.0, 0.0, ratio),
+            None => (page_x, page_y, ratio),
+        };
+        Ok(crate::marks::MarkTransform {
+            origin_x,
+            origin_y,
+            scale,
+        })
+    }
+
+    /// Document-space boxes for the action IDs in the current action map, plus
+    /// how many IDs were left out by [`crate::marks::MAX_MARK_BOXES`].
+    ///
+    /// Nothing is scrolled into view: a mark must describe where an element is
+    /// in the captured picture.
+    async fn collect_mark_boxes(&self) -> Result<(Vec<crate::marks::MarkBox>, usize), CoreError> {
+        let (page_x, page_y) = self.visual_viewport_offset().await?;
+        let mut ids: Vec<u32> = self.action_map.keys().copied().collect();
+        ids.sort_unstable();
+        let omitted = ids.len().saturating_sub(crate::marks::MAX_MARK_BOXES);
+        ids.truncate(crate::marks::MAX_MARK_BOXES);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(backend) = self.action_map.get(&id).copied() else {
+                continue;
+            };
+            let Ok((_, _, left, top, width, height)) = self
+                .driver
+                .resolve_backend_rect_without_scrolling(backend)
+                .await
+            else {
+                continue;
+            };
+            if !width.is_finite() || !height.is_finite() || width < 0.5 || height < 0.5 {
+                continue;
+            }
+            let (role, name) = self
+                .action_labels
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| (String::from("element"), String::new()));
+            out.push(crate::marks::MarkBox {
+                action_id: id,
+                role,
+                name,
+                x: left + page_x,
+                y: top + page_y,
+                width,
+                height,
+            });
+        }
+        Ok((out, omitted))
+    }
+
+    pub(in crate::session) async fn screenshot_viewport(&self) -> Result<String, CoreError> {
+        self.screenshot(ScreenshotOptions::default()).await
+    }
+
+    pub(in crate::session) async fn font_status(&self) -> Result<Value, CoreError> {
+        self.driver.await_fonts_ready().await
+    }
+
+    async fn restore_resource_policy(&self) -> Result<(), CoreError> {
+        if self.resource_policy != ResourcePolicy::FullRender {
+            self.driver
+                .set_resource_policy(self.resource_policy)
+                .await?;
+            self.faithful_render_restore_needed
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn lock_faithful_render(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, CoreError> {
+        let guard = Arc::clone(&self.faithful_render_lock).lock_owned().await;
+        if self
+            .faithful_render_restore_needed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.driver
+                .set_resource_policy(self.resource_policy)
+                .await?;
+            self.faithful_render_restore_needed
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        Ok(guard)
+    }
+
+    async fn prepare_for_faithful_render(
+        &self,
+        prepare_lazy_content: bool,
+        timeout_ms: u64,
+    ) -> Result<(), CoreError> {
+        let needs_lift = self.resource_policy != ResourcePolicy::FullRender;
+        if needs_lift {
+            self.driver
+                .set_blocklist(blocked_patterns_for_screenshot(self.resource_policy))
+                .await?;
+            self.reload_blocked_images().await?;
+            self.reload_blocked_fonts().await?;
+        }
+        if prepare_lazy_content {
+            self.prepare_lazy_content_for_screenshot().await?;
+        }
+        self.wait_for_visual_ready(timeout_ms).await?;
+        Ok(())
+    }
+
+    async fn reload_blocked_images(&self) -> Result<(), CoreError> {
+        const MAX_RETRY: usize = 200;
+        let expr = format!(
+            r#"(function(){{
+      const imgs = Array.from(document.images || []);
+      let n = 0;
+      for (const img of imgs) {{
+        if (n >= {MAX_RETRY}) break;
+        if (img.complete && img.naturalWidth > 0) continue;
+        const src = img.currentSrc || img.src;
+        if (!src || src.indexOf('data:') === 0) continue;
+        if (img.srcset) {{
+          const s = img.srcset;
+          img.srcset = '';
+          img.srcset = s;
+        }} else {{
+          img.src = '';
+          img.src = src;
+        }}
+        n++;
+      }}
+      return n;
+    }})()"#
+        );
+        let _ = self.driver.evaluate(&expr).await?;
+        Ok(())
+    }
+
+    async fn reload_blocked_fonts(&self) -> Result<(), CoreError> {
+        let _ = self
+            .driver
+            .evaluate_awaiting_promise(
+                r#"(async () => {
+                  if (!document.fonts || typeof document.fonts[Symbol.iterator] !== 'function') return 0;
+                  let count = 0;
+                  for (const face of document.fonts) {
+                    if (face.status !== 'loaded') {
+                      count++;
+                      try { await face.load(); } catch (_) {}
+                    }
+                  }
+                  return count;
+                })()"#,
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn prepare_lazy_content_for_screenshot(&self) -> Result<(), CoreError> {
+        let saved_y = self
+            .driver
+            .evaluate("window.scrollY")
+            .await?
+            .as_f64()
+            .ok_or_else(|| {
+                CoreError::NavigationFailed("could not read the page scroll position".to_string())
+            })?;
+        let script = format!(
+            r#"(function(){{
+      try {{
+        const root = document.documentElement;
+        if (!root) return true;
+        const h = Math.max(document.body ? document.body.scrollHeight : 0, root.scrollHeight || 0);
+        const step = Math.max(400, window.innerHeight);
+        for (let y = 0; y < h; y += step) {{ window.scrollTo(0, y); }}
+        return true;
+      }} finally {{
+        const key = Symbol.for('flashbrowse.screenshot.scroll.restore');
+        window[key] = setTimeout(() => {{ delete window[key]; window.scrollTo(0, {saved_y}); }}, 150);
+      }}
+    }})()"#
+        );
+        self.driver.evaluate(&script).await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.driver
+            .evaluate(&format!("(() => {{ const key = Symbol.for('flashbrowse.screenshot.scroll.restore'); clearTimeout(window[key]); delete window[key]; window.scrollTo(0, {saved_y}); return true; }})()"))
+            .await?;
+        Ok(())
+    }
+
+    async fn wait_for_visual_ready(&self, timeout_ms: u64) -> Result<(), CoreError> {
+        let budget = timeout_ms.clamp(500, SCREENSHOT_PREPARE_MS_MAX);
+        let deadline = {
+            let now = tokio::time::Instant::now();
+            now.checked_add(Duration::from_millis(budget))
+                .unwrap_or(now)
+        };
+        let quiet_ms = 350u64;
+        let budget_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let fonts_ok =
+            match tokio::time::timeout(budget_remaining, self.driver.await_fonts_ready()).await {
+                Ok(Ok(value)) => value.as_str() == Some("loaded"),
+                _ => false,
+            };
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let net_idle = self.net.idle(quiet_ms);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let images_ok = match tokio::time::timeout(remaining, self.images_ready()).await {
+                Ok(result) => result?,
+                Err(_) => break,
+            };
+            if net_idle && images_ok && fonts_ok {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+        }
+        Ok(())
+    }
+
+    async fn images_ready(&self) -> Result<bool, CoreError> {
+        let expr = r#"(function(){
+      const imgs = Array.from(document.images || []);
+      if (imgs.length === 0) return true;
+      return imgs.every(function(img){
+        if (!img.src) return true;
+        return img.complete;
+      });
+    })()"#;
+        self.driver.evaluate(expr).await?.as_bool().ok_or_else(|| {
+            CoreError::NavigationFailed("could not check image readiness".to_string())
+        })
+    }
+
+    pub(in crate::session) async fn emulate(
+        &self,
+        opts: EmulationOptions,
+    ) -> Result<(), CoreError> {
+        if let Some(vp) = opts.viewport {
+            let w = u32::try_from(vp.width.max(1)).unwrap_or(1280);
+            let h = u32::try_from(vp.height.max(1)).unwrap_or(800);
+            browsing_context::set_viewport(
+                &self.client,
+                &self.context_id,
+                Some((w, h)),
+                Some(vp.device_scale_factor),
+            )
+            .await?;
+        }
+        if let Some(tz) = opts.timezone {
+            let tz_opt = (!tz.is_empty()).then_some(tz.as_str());
+            emulation::set_timezone_override(&self.client, &self.context_id, tz_opt).await?;
+        }
+        if let Some(loc) = opts.locale {
+            let loc_opt = (!loc.is_empty()).then_some(loc.as_str());
+            emulation::set_locale_override(&self.client, &self.context_id, loc_opt).await?;
+        }
+        if let Some(geo) = opts.geolocation {
+            emulation::set_geolocation_override(
+                &self.client,
+                &self.context_id,
+                Some((geo.latitude, geo.longitude, geo.accuracy)),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::session) async fn reset_emulation(&self) -> Result<(), CoreError> {
+        let mut first_err: Option<CoreError> = None;
+        let mut remember = |result: Result<(), flashbrowse_bidi::BidiError>| {
+            if let Err(err) = result {
+                first_err.get_or_insert(err.into());
+            }
+        };
+        remember(browsing_context::set_viewport(&self.client, &self.context_id, None, None).await);
+        remember(emulation::set_timezone_override(&self.client, &self.context_id, None).await);
+        remember(emulation::set_locale_override(&self.client, &self.context_id, None).await);
+        remember(emulation::set_geolocation_override(&self.client, &self.context_id, None).await);
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    pub(in crate::session) async fn grant_permissions(
+        &self,
+        origin: Option<&str>,
+        permission_names: &[String],
+    ) -> Result<(), CoreError> {
+        let target_origin = match origin {
+            Some(o) if !o.is_empty() => o.to_string(),
+            _ => {
+                let eval = self
+                    .driver
+                    .evaluate("location.origin")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| self.url.clone());
+                eval
+            }
+        };
+        for name in permission_names {
+            let mapped = match name.as_str() {
+                "clipboardReadWrite" => "clipboard-read",
+                other => other,
+            };
+            permissions::set_permission(
+                &self.client,
+                mapped,
+                "granted",
+                &target_origin,
+                self.target_user_context.as_deref(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::session) async fn print_to_pdf(
+        &self,
+        opts: PdfOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        self.print_to_pdf_with_options(opts.into()).await
+    }
+
+    pub(in crate::session) async fn print_to_pdf_with_options(
+        &self,
+        opts: PdfExportOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        const CM_PER_INCH: f64 = 2.54;
+        let safe_scale = if opts.scale.is_finite() {
+            opts.scale.clamp(0.1, 2.0)
+        } else {
+            1.0
+        };
+        let capture_lock = self.lock_faithful_render().await?;
+        let restore_on_drop = self.resource_policy != ResourcePolicy::FullRender;
+        if restore_on_drop {
+            self.faithful_render_restore_needed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let mut guard = BidiFaithfulRenderGuard {
+            intercept: self.intercept.clone(),
+            resource_policy: self.resource_policy,
+            restore_needed: Arc::clone(&self.faithful_render_restore_needed),
+            capture_lock: Some(capture_lock),
+            armed: restore_on_drop,
+        };
+        let prepare = self
+            .prepare_for_faithful_render(opts.prepare_lazy_content, opts.timeout_ms)
+            .await;
+        if let Err(error) = prepare {
+            if let Err(restore_error) = self.restore_resource_policy().await {
+                return Err(CoreError::NavigationFailed(format!(
+                    "PDF preparation failed: {error}; resource policy restoration failed: {restore_error}"
+                )));
+            }
+            guard.armed = false;
+            return Err(error);
+        }
+
+        let print_res = browsing_context::print(
+            &self.client,
+            &self.context_id,
+            &browsing_context::PrintOptions {
+                landscape: opts.landscape,
+                background: opts.print_background,
+                scale: safe_scale,
+                page_width_cm: opts.paper_width * CM_PER_INCH,
+                page_height_cm: opts.paper_height * CM_PER_INCH,
+                margin_top_cm: opts.margin_top * CM_PER_INCH,
+                margin_right_cm: opts.margin_right * CM_PER_INCH,
+                margin_bottom_cm: opts.margin_bottom * CM_PER_INCH,
+                margin_left_cm: opts.margin_left * CM_PER_INCH,
+                shrink_to_fit: opts.prefer_css_page_size,
+            },
+        )
+        .await;
+        self.restore_resource_policy().await?;
+        guard.armed = false;
+        let data = print_res?;
+        fetch::decode_base64(&data).map_err(CoreError::NavigationFailed)
+    }
+}

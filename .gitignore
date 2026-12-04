@@ -4,3 +4,4 @@ chrome-profile/
 *.log
 .impeccable/
 EVAL-PLAN.md
+.zcode/
