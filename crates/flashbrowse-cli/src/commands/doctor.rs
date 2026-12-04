@@ -298,15 +298,23 @@ fn mem_available_mb_windows() -> Option<u64> {
         .args([
             "-NoProfile",
             "-Command",
-            "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB",
+            // Integer math inside PowerShell: a fractional result is printed
+            // with the user's locale (decimal comma) and would not parse.
+            "[int64][math]::Floor((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB)",
         ])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout);
-    s.trim().parse::<u64>().ok()
+    parse_mb(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse a megabyte count printed by PowerShell. Accepts a plain integer and,
+/// defensively, a fractional value with either `.` or `,` as the separator.
+#[cfg(any(test, target_os = "windows"))]
+fn parse_mb(s: &str) -> Option<u64> {
+    s.trim().split(['.', ',']).next()?.parse::<u64>().ok()
 }
 
 // Only the `ps`-based orphan scan uses this; Windows counts via PowerShell.
@@ -365,5 +373,19 @@ mod tests {
         assert!(!chrome_cmdline_has_flashbrowse_profile(
             "/usr/bin/chrome --user-data-dir=/tmp/my-profile"
         ));
+    }
+}
+
+#[cfg(test)]
+mod parse_mb_tests {
+    use super::parse_mb;
+
+    #[test]
+    fn parses_integer_and_locale_decimals() {
+        assert_eq!(parse_mb("  769  "), Some(769));
+        assert_eq!(parse_mb("769,88671875"), Some(769));
+        assert_eq!(parse_mb("769.88671875"), Some(769));
+        assert_eq!(parse_mb(""), None);
+        assert_eq!(parse_mb("abc"), None);
     }
 }
