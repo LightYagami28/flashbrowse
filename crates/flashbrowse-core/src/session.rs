@@ -880,6 +880,13 @@ pub struct CdpSession {
     target_context_id: Option<String>,
     /// Isolated context created and owned by this session, if any.
     browser_context_id: Option<String>,
+    /// Test-only: make this session's `select_tab` state restore fail.
+    ///
+    /// The fault is per session on purpose. A process-wide flag would be seen
+    /// by every other test that selects a tab while it is set, and the unit
+    /// tests run in parallel threads in one process.
+    #[cfg(test)]
+    restore_fails_for_tests: bool,
     /// Dropping this wakes and stops all background CDP event tasks for this session.
     _stop_tx: tokio::sync::watch::Sender<()>,
 }

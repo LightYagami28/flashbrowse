@@ -8,16 +8,15 @@ use super::*;
 /// rejected before it is ever stored, and a crashed renderer fails at attach
 /// instead. So the failure is injected. Without it the ownership bug is
 /// invisible, because the old code was already correct on the success path.
-#[cfg(test)]
-static SELECT_TAB_RESTORE_FAILS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-pub(crate) fn fail_select_tab_restore_for_tests(fail: bool) {
-    SELECT_TAB_RESTORE_FAILS.store(fail, std::sync::atomic::Ordering::Relaxed);
-}
-
+///
+/// The injection is scoped to the session that asked for it, so a test running
+/// in parallel cannot see it.
 impl CdpSession {
+    #[cfg(test)]
+    pub(crate) fn set_restore_fails_for_tests(&mut self, fail: bool) {
+        self.restore_fails_for_tests = fail;
+    }
+
     /// Create a new isolated session inside an existing `browserContextId` on the same Chrome.
     pub async fn new_in_context(
         client: Arc<CdpClient>,
@@ -153,7 +152,7 @@ impl CdpSession {
         .await?;
         let restore = async {
             #[cfg(test)]
-            if SELECT_TAB_RESTORE_FAILS.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.restore_fails_for_tests {
                 return Err(CoreError::NavigationFailed(
                     "injected per-session state restore failure".to_string(),
                 ));

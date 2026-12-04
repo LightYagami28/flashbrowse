@@ -400,9 +400,11 @@ mod settle_shadow_tests {
         .expect("create a second tab in the isolated context")
         .target_id;
 
-        super::tabs::fail_select_tab_restore_for_tests(true);
+        // The injected failure is scoped to this session, so a test running in
+        // parallel cannot see it.
+        isolated.set_restore_fails_for_tests(true);
         let outcome = isolated.select_tab(&second, &config).await;
-        super::tabs::fail_select_tab_restore_for_tests(false);
+        isolated.set_restore_fails_for_tests(false);
         assert!(
             outcome.is_err(),
             "the injected restore failure must surface: {outcome:?}"

@@ -126,6 +126,8 @@ impl CdpSession {
             extra_headers: HashMap::new(),
             target_context_id,
             browser_context_id: None,
+            #[cfg(test)]
+            restore_fails_for_tests: false,
             _stop_tx: stop_tx,
         })
     }
@@ -286,6 +288,8 @@ impl CdpSession {
             extra_headers: HashMap::new(),
             target_context_id,
             browser_context_id: None,
+            #[cfg(test)]
+            restore_fails_for_tests: false,
             _stop_tx: stop_tx,
         };
         // Wait for the popup document to finish loading and remain quiet long
