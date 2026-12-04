@@ -104,6 +104,28 @@ pub async fn dispose_browser_context(
     Ok(())
 }
 
+/// Response of `Target.getBrowserContexts`.
+///
+/// No `#[serde(default)]`: a response that omits the field must be an error,
+/// because a silently empty list would make every disposal look verified.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetBrowserContextsResponse {
+    pub browser_context_ids: Vec<String>,
+}
+
+/// List the browser contexts Chrome still has open.
+///
+/// A disposal that returned `Ok` is not proof that the context is gone: this
+/// is the call that proves it.
+pub async fn get_browser_contexts(
+    client: &CdpClient,
+) -> Result<GetBrowserContextsResponse, CdpError> {
+    client
+        .send_typed(None, "Target.getBrowserContexts", &serde_json::json!({}))
+        .await
+}
+
 /// Target metadata from `Target.getTargets`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

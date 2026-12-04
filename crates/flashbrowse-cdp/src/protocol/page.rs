@@ -252,7 +252,6 @@ pub async fn capture_screenshot(
 ) -> Result<CaptureScreenshotResponse, CdpError> {
     capture_screenshot_clipped(client, session_id, full_page, None).await
 }
-
 /// `Page.captureScreenshot` with an optional element clip viewport.
 pub async fn capture_screenshot_clipped(
     client: &CdpClient,
@@ -269,6 +268,52 @@ pub async fn capture_screenshot_clipped(
                 capture_beyond_viewport: Some(full_page),
                 clip,
             },
+        )
+        .await
+}
+
+/// A viewport rectangle in `Page.getLayoutMetrics`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutViewport {
+    /// Horizontal offset of the viewport within the document, in CSS pixels.
+    #[serde(default)]
+    pub page_x: f64,
+    /// Vertical offset of the viewport within the document, in CSS pixels.
+    #[serde(default)]
+    pub page_y: f64,
+    #[serde(default)]
+    pub client_width: f64,
+    #[serde(default)]
+    pub client_height: f64,
+}
+
+/// Response of `Page.getLayoutMetrics`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetLayoutMetricsResponse {
+    #[serde(default)]
+    pub layout_viewport: Option<LayoutViewport>,
+    #[serde(default)]
+    pub visual_viewport: Option<LayoutViewport>,
+}
+
+/// `Page.getLayoutMetrics` - the offset of the visual viewport inside the
+/// document.
+///
+/// `Page.captureScreenshot` clips are **document** relative while
+/// `DOM.getBoxModel` quads are **viewport** relative, so a capture needs this
+/// offset to convert one into the other. `visualViewport` is preferred because
+/// it also accounts for pinch zoom; `layoutViewport` is the fallback.
+pub async fn get_layout_metrics(
+    client: &CdpClient,
+    session_id: &str,
+) -> Result<GetLayoutMetricsResponse, CdpError> {
+    client
+        .send_typed(
+            Some(session_id),
+            "Page.getLayoutMetrics",
+            &serde_json::json!({}),
         )
         .await
 }
