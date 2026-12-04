@@ -34,6 +34,21 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
   its green and blue channels. The comparison now runs in `u16` and looks for
   a red-dominant pixel anywhere in the clip, which is what the test is about:
   the clip has to show the button and not the grey spacer.
+- The macOS CI leg failed in the out-of-process iframe test. The managed
+  browser flashbrowse installs is `chrome-headless-shell`, which has no
+  renderer process separation, so there a cross-site frame stays in the
+  parent process and the premise of the assertion cannot hold. The test now
+  waits for the frame target, names the browser in the skip message when the
+  frame stays in-process, and keeps the strict assertion for the browsers
+  that can produce an out-of-process frame. CI now runs that one test
+  against the full Chrome-for-Testing build on macOS and Windows.
+- The Windows CI leg failed in the Firefox persistent session tests. The Rust
+  standard library always passes `bInheritHandles = TRUE` to `CreateProcessW`,
+  so the detached Firefox inherited the write end of the CLI's own standard
+  output pipe and kept it open, and a reader that waits for the end of the
+  output never saw it. The Firefox launcher now drops the inherit flag from
+  the three standard handles before the browser is spawned, which is the
+  guard the Chromium launcher already had.
 
 ## [1.7.0] - 2026-12-03
 
