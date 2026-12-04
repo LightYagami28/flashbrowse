@@ -1,8 +1,11 @@
 //! Regression test for GitHub issue #1:
 //! `open --session-id <id>` must keep Chromium alive after the CLI exits
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 struct SessionGuard {
     bin: &'static str,
@@ -25,6 +28,158 @@ impl Drop for ProfileGuard {
     }
 }
 
+/// The output of one CLI invocation.
+struct CliOutput {
+    status: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// The CLI did not exit within its deadline and was killed.
+    timed_out: bool,
+    /// The CLI exited but its output pipes stayed open, so something it
+    /// started still holds the write end.
+    pipes_open: bool,
+}
+
+impl CliOutput {
+    fn success(&self) -> bool {
+        self.status == Some(0)
+    }
+
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).to_string()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).to_string()
+    }
+
+    /// Panic with everything the child wrote, so a failure says where it
+    /// stopped instead of only that it stopped.
+    fn expect_success(&self, what: &str) {
+        assert!(
+            !self.timed_out,
+            "{what} did not finish within the timeout; stdout={}, stderr={}",
+            self.stdout(),
+            self.stderr()
+        );
+        assert!(
+            !self.pipes_open,
+            "{what} exited but its output pipe stayed open, so something it started still holds the write end; stdout={}, stderr={}",
+            self.stdout(),
+            self.stderr()
+        );
+        assert!(
+            self.success(),
+            "{what} failed: stdout={}, stderr={}",
+            self.stdout(),
+            self.stderr()
+        );
+    }
+}
+
+/// Collect what a pipe delivered, and whether it ever closed.
+///
+/// The chunks are collected as they arrive, so the output survives a pipe
+/// that never reaches EOF. That case is reported instead of being hidden
+/// behind an empty buffer: a CLI that exits while something it started
+/// still holds the write end leaves the pipe open forever.
+fn drain_pipe(rx: mpsc::Receiver<Vec<u8>>, grace: Duration) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let deadline = Instant::now() + grace;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return (out, false),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return (out, true);
+                }
+            }
+        }
+    }
+}
+
+/// Run the CLI and collect its output, with a hard limit.
+///
+/// `Command::output()` waits for the child to exit and for its pipes to
+/// close, so a CLI that never finishes blocks the test binary until the CI
+/// job timeout kills it, with nothing in the log to show where it stopped.
+/// The limit turns that into a failure that names the child and prints what
+/// it managed to write.
+fn run_cli(bin: &str, args: &[&str], limit: Duration) -> CliOutput {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("run {bin} {args:?}: {error}"));
+    let mut out_pipe = child.stdout.take().expect("stdout pipe");
+    let mut err_pipe = child.stderr.take().expect("stderr pipe");
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match out_pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match err_pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if err_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + limit;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+    // The pipes are read on their own threads, so a child that was killed
+    // cannot leave this test waiting on an inherited pipe handle.
+    let (stdout, stdout_open) = drain_pipe(out_rx, Duration::from_secs(5));
+    let (stderr, stderr_open) = drain_pipe(err_rx, Duration::from_secs(5));
+    CliOutput {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+        pipes_open: stdout_open || stderr_open,
+    }
+}
+
+/// How long a single CLI invocation may take.
+///
+/// Generous enough for a loaded runner, short enough that a hang fails the
+/// test instead of the whole job.
+const CLI_TIMEOUT: Duration = Duration::from_secs(120);
 fn firefox_available(test_name: &str) -> bool {
     match flashbrowse_bidi::find_firefox(None) {
         Ok(_) => true,
@@ -104,30 +259,32 @@ fn firefox_persistent_session_recovers_after_invalid_action_id() {
     };
     let url = "data:text/html,<button onclick=\"document.body.append('clicked')\">Go</button>";
 
-    let open = Command::new(bin)
-        .args([
+    let open = run_cli(
+        bin,
+        &[
             "--engine",
             "firefox",
             "open",
             url,
             "--session-id",
             &session_id,
-        ])
-        .output()
-        .expect("run flashbrowse Firefox open");
-    assert!(
-        open.status.success(),
-        "Firefox open failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&open.stdout),
-        String::from_utf8_lossy(&open.stderr)
+        ],
+        CLI_TIMEOUT,
     );
-    let open_out = String::from_utf8_lossy(&open.stdout);
-    assert!(open_out.contains("Button: \"Go\""), "{open_out}");
+    open.expect_success("flashbrowse Firefox open");
+    let open_out = open.stdout();
+    assert!(
+        open_out.contains("Button: \"Go\""),
+        "the open must print the action tree; stdout={open_out:?}, stderr={:?}, pipes_open={}",
+        open.stderr(),
+        open.pipes_open
+    );
 
     // The invalid id still attaches to Firefox. Its BiDi session must end on
     // the error path so the following CLI invocation can create a new one.
-    let invalid = Command::new(bin)
-        .args([
+    let invalid = run_cli(
+        bin,
+        &[
             "--engine",
             "firefox",
             "act",
@@ -136,18 +293,31 @@ fn firefox_persistent_session_recovers_after_invalid_action_id() {
             &session_id,
             "--action",
             "click",
-        ])
-        .output()
-        .expect("run flashbrowse Firefox act with invalid action id");
+        ],
+        CLI_TIMEOUT,
+    );
     assert!(
-        !invalid.status.success(),
+        !invalid.timed_out,
+        "flashbrowse Firefox act with invalid action id did not finish within the timeout; stdout={}, stderr={}",
+        invalid.stdout(),
+        invalid.stderr()
+    );
+    assert!(
+        !invalid.pipes_open,
+        "flashbrowse Firefox act with invalid action id exited but its output pipe stayed open, so something it started still holds the write end; stdout={}, stderr={}",
+        invalid.stdout(),
+        invalid.stderr()
+    );
+    assert!(
+        !invalid.success(),
         "invalid action id should fail: stdout={}, stderr={}",
-        String::from_utf8_lossy(&invalid.stdout),
-        String::from_utf8_lossy(&invalid.stderr)
+        invalid.stdout(),
+        invalid.stderr()
     );
 
-    let act = Command::new(bin)
-        .args([
+    let act = run_cli(
+        bin,
+        &[
             "--engine",
             "firefox",
             "act",
@@ -156,20 +326,11 @@ fn firefox_persistent_session_recovers_after_invalid_action_id() {
             &session_id,
             "--action",
             "click",
-        ])
-        .output()
-        .expect("run flashbrowse Firefox act after invalid action id");
-    assert!(
-        act.status.success(),
-        "act failed after invalid id: stdout={}, stderr={}",
-        String::from_utf8_lossy(&act.stdout),
-        String::from_utf8_lossy(&act.stderr)
+        ],
+        CLI_TIMEOUT,
     );
-    assert!(
-        String::from_utf8_lossy(&act.stdout).contains("clicked"),
-        "{}",
-        String::from_utf8_lossy(&act.stdout)
-    );
+    act.expect_success("flashbrowse Firefox act after invalid action id");
+    assert!(act.stdout().contains("clicked"), "{}", act.stdout());
 }
 
 /// `--engine` on `act` must not be silently ignored: the session record is
@@ -348,8 +509,10 @@ fn firefox_open_keeps_caller_profile_preferences_unchanged() {
         id: session_id.clone(),
     };
 
-    let open = Command::new(bin)
-        .args([
+    let profile_arg = profile.to_string_lossy().to_string();
+    let open = run_cli(
+        bin,
+        &[
             "--engine",
             "firefox",
             "open",
@@ -357,30 +520,18 @@ fn firefox_open_keeps_caller_profile_preferences_unchanged() {
             "--session-id",
             &session_id,
             "--user-data-dir",
-        ])
-        .arg(&profile)
-        .output()
-        .expect("run flashbrowse Firefox open with caller profile");
-    assert!(
-        open.status.success(),
-        "Firefox open failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&open.stdout),
-        String::from_utf8_lossy(&open.stderr)
+            &profile_arg,
+        ],
+        CLI_TIMEOUT,
     );
+    open.expect_success("flashbrowse Firefox open with caller profile");
     assert_eq!(
         std::fs::read(&user_js).expect("read caller profile preferences after open"),
         original
     );
 
-    let close = Command::new(bin)
-        .args(["close", "--session-id", &session_id])
-        .output()
-        .expect("run flashbrowse close for Firefox profile");
-    assert!(
-        close.status.success(),
-        "close failed: stderr={}",
-        String::from_utf8_lossy(&close.stderr)
-    );
+    let close = run_cli(bin, &["close", "--session-id", &session_id], CLI_TIMEOUT);
+    close.expect_success("flashbrowse close for Firefox profile");
     assert_eq!(
         std::fs::read(&user_js).expect("caller profile should remain after close"),
         original
