@@ -226,7 +226,7 @@ fn record_tool_metric(
     tracing::debug!(
         tool = name,
         ms = r.ms,
-        tokens = r.tokens,
+        payload_units = r.payload_units,
         actions = r.actions,
         ok = r.ok,
         "mcp tool call"

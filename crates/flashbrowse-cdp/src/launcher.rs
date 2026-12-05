@@ -484,20 +484,16 @@ pub async fn launch_chrome(opts: LaunchOptions) -> Result<ChromeProcess, CdpErro
         .kill_on_drop(true);
     // Own process group on Unix so shutdown kills grandchildren too (H5).
     #[cfg(unix)]
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
     // Linux: kernel-enforced parent-death signal. If flashbrowse is killed
     // (SIGTERM/SIGKILL/panic), Chromium dies with it - otherwise every
     // interrupted run leaks a browser (measured: 573 orphans).
     #[cfg(target_os = "linux")]
     unsafe {
+        use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
             // PR_SET_PDEATHSIG = 1
             if libc::prctl(1, libc::SIGKILL as libc::c_int, 0, 0, 0) != 0 {

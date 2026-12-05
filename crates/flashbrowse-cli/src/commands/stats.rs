@@ -16,8 +16,8 @@ pub fn run(limit: usize, json_output: bool) {
             "p95_ms": stats.p95_ms,
             "max_ms": stats.max_ms,
             "avg_ms": stats.avg_ms,
-            "p50_tokens": stats.p50_tokens,
-            "total_tokens": stats.total_tokens,
+            "p50_payload_units": stats.p50_payload_units,
+            "total_payload_units": stats.total_payload_units,
             "avg_actions": stats.avg_actions,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -33,8 +33,8 @@ pub fn run(limit: usize, json_output: bool) {
         stats.p50_ms, stats.p95_ms, stats.max_ms, stats.avg_ms
     );
     println!(
-        "  payload   p50 {} tokens   total {} tokens   avg {} actions",
-        stats.p50_tokens, stats.total_tokens, stats.avg_actions
+        "  payload   p50 {} units   total {} units   avg {} actions",
+        stats.p50_payload_units, stats.total_payload_units, stats.avg_actions
     );
     println!(
         "  errors    {} ({:.1}%)",
