@@ -485,7 +485,6 @@ pub async fn launch_chrome(opts: LaunchOptions) -> Result<ChromeProcess, CdpErro
     // Own process group on Unix so shutdown kills grandchildren too (H5).
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     // Linux: kernel-enforced parent-death signal. If flashbrowse is killed
@@ -493,7 +492,6 @@ pub async fn launch_chrome(opts: LaunchOptions) -> Result<ChromeProcess, CdpErro
     // interrupted run leaks a browser (measured: 573 orphans).
     #[cfg(target_os = "linux")]
     unsafe {
-        use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
             // PR_SET_PDEATHSIG = 1
             if libc::prctl(1, libc::SIGKILL as libc::c_int, 0, 0, 0) != 0 {
