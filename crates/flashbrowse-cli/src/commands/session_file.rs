@@ -136,13 +136,22 @@ pub fn read_session(id: &str) -> anyhow::Result<Option<PersistedSession>> {
 pub fn remove_session(id: &str) -> anyhow::Result<()> {
     if let Some(rec) = read_session(id)? {
         let _ = fs::remove_file(session_file(id));
-        // Best-effort profile cleanup - ONLY under the temp dir to avoid
-        // deleting a caller-supplied profile path (H1 defense in depth).
+        // Best-effort profile cleanup - ONLY under our app-controlled profiles dir
+        // to avoid deleting a caller-supplied profile path (H1 defense in depth).
         // Canonicalize first: `starts_with` alone lets `/tmp/../etc` pass.
         if let Ok(p) = std::fs::canonicalize(&rec.user_data_dir) {
-            let tmp = std::fs::canonicalize(std::env::temp_dir())
-                .unwrap_or_else(|_| std::env::temp_dir());
-            if p.starts_with(&tmp) && p.components().count() >= 3 && p != tmp {
+            let profiles_dir = flashbrowse_cache_dir().join("profiles");
+            let safe_root =
+                std::fs::canonicalize(&profiles_dir).unwrap_or_else(|_| profiles_dir.clone());
+            let legacy_tmp = std::env::var_os("TMPDIR")
+                .or_else(|| std::env::var_os("TMP"))
+                .or_else(|| std::env::var_os("TEMP"))
+                .map(PathBuf::from);
+            let in_profiles = p.starts_with(&safe_root) && p != safe_root;
+            let in_legacy_tmp = legacy_tmp
+                .and_then(|t| std::fs::canonicalize(t).ok())
+                .is_some_and(|t| p.starts_with(&t) && p != t);
+            if (in_profiles || in_legacy_tmp) && p.components().count() >= 3 {
                 let _ = fs::remove_dir_all(&p);
             }
         }

@@ -1,4 +1,4 @@
-//! `flashbrowse bench [urls...]` - token/latency/memory benchmarks.
+//! `flashbrowse bench [urls...]` - size/latency/memory benchmarks.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -10,8 +10,8 @@ use flashbrowse_core::{normalize_url, BrowserSession, ResourcePolicy, SessionCon
 /// Standard default targets (kept network-minimal for CI speed).
 const DEFAULT_URLS: &[&str] = &["https://example.com"];
 
-/// Token estimate in *characters* (caller passes char count, not bytes).
-fn token_estimate(chars: usize) -> usize {
+/// Size estimate in *characters* (caller passes char count, not bytes).
+fn unit_estimate(chars: usize) -> usize {
     chars.div_ceil(4)
 }
 
@@ -83,16 +83,16 @@ pub async fn run(
             Ok(row) => println!(
                 "{:<38} {:>8}t {:>10}t {:>8}ms {:>7}{}",
                 trim_url(url),
-                row.raw_tokens,
-                row.ax_tokens,
+                row.raw_units,
+                row.ax_units,
                 row.latency_ms,
                 row.rss_mb
                     .map(|m| format!("{m:.0}M"))
                     .unwrap_or_else(|| "n/a".to_string()),
-                if row.raw_tokens > 0 && row.ax_tokens > 0 {
+                if row.raw_units > 0 && row.ax_units > 0 {
                     format!(
                         "  ({:.0}% reduction)",
-                        (1.0 - row.ax_tokens as f64 / row.raw_tokens as f64) * 100.0
+                        (1.0 - row.ax_units as f64 / row.raw_units as f64) * 100.0
                     )
                 } else {
                     String::new()
@@ -121,8 +121,8 @@ pub async fn run(
 }
 
 struct BenchRow {
-    raw_tokens: usize,
-    ax_tokens: usize,
+    raw_units: usize,
+    ax_units: usize,
     latency_ms: u128,
     rss_mb: Option<f64>,
 }
@@ -171,8 +171,8 @@ async fn bench_one(
 
     let tree_chars = char_count(&tree);
     Ok(BenchRow {
-        raw_tokens: token_estimate(raw_chars),
-        ax_tokens: token_estimate(tree_chars),
+        raw_units: unit_estimate(raw_chars),
+        ax_units: unit_estimate(tree_chars),
         latency_ms,
         rss_mb: rss,
     })

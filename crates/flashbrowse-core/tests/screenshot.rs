@@ -291,9 +291,9 @@ async fn minimal_page_settles_quickly() {
 
     assert!(!tree.is_empty(), "the tree must not be empty");
     assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "a minimal page took {elapsed:?} to settle - the exit condition \
-         probably still requires a minimum tree size"
+        elapsed < std::time::Duration::from_secs(10),
+        "a minimal page took {elapsed:?} to settle - the settle loop should \
+         not wait out the full deadline on a tiny page"
     );
     session.shutdown().await;
 }

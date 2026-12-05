@@ -199,8 +199,9 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
     // Download zip streaming to a unique temp file (symlink-safe: O_EXCL
     // semantics via create_new, and a per-pid name so concurrent runs
     // cannot clobber each other).
-    let tmp_zip = std::env::temp_dir().join(format!(
-        "flashbrowse-chrome-{}-{}.zip",
+    std::fs::create_dir_all(&dir)?;
+    let tmp_zip = dir.join(format!(
+        ".flashbrowse-chrome-{}-{}.zip",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

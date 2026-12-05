@@ -41,8 +41,8 @@ pub struct MetricRecord {
     pub target: String,
     /// Duration in milliseconds.
     pub ms: u64,
-    /// Agent-visible payload size in tokens (4 chars/token).
-    pub tokens: u64,
+    /// Agent-visible payload size estimate (4 chars per unit).
+    pub payload_units: u64,
     /// Number of actionable elements (when known).
     pub actions: u64,
     /// `true` when the operation succeeded.
@@ -60,7 +60,7 @@ impl MetricRecord {
             op: op.to_string(),
             target: target.to_string(),
             ms,
-            tokens: 0,
+            payload_units: 0,
             actions: 0,
             ok: true,
             error: None,
@@ -69,7 +69,7 @@ impl MetricRecord {
 
     /// Attach the payload size.
     pub fn with_payload(mut self, chars: usize, actions: usize) -> Self {
-        self.tokens = estimate_tokens(chars);
+        self.payload_units = estimate_payload_units(chars);
         self.actions = actions as u64;
         self
     }
@@ -100,10 +100,10 @@ pub fn count_actions(tree: &str) -> usize {
         .count()
 }
 
-/// Estimate the token cost of a payload (4 chars per token, the usual
+/// Estimate payload size units for a payload (4 chars per unit, the usual
 /// English average). Deliberately an estimate: the point is to compare
 /// payload sizes, not to bill anyone.
-pub fn estimate_tokens(chars: usize) -> u64 {
+pub fn estimate_payload_units(chars: usize) -> u64 {
     chars.div_ceil(4) as u64
 }
 
@@ -185,10 +185,10 @@ pub struct Stats {
     pub max_ms: u64,
     /// Mean latency in ms.
     pub avg_ms: u64,
-    /// Median payload tokens.
-    pub p50_tokens: u64,
-    /// Total payload tokens.
-    pub total_tokens: u64,
+    /// Median payload size units.
+    pub p50_payload_units: u64,
+    /// Total payload size units.
+    pub total_payload_units: u64,
     /// Mean number of actions per operation.
     pub avg_actions: f64,
 }
@@ -210,17 +210,17 @@ impl Stats {
                 p95_ms: 0,
                 max_ms: 0,
                 avg_ms: 0,
-                p50_tokens: 0,
-                total_tokens: 0,
+                p50_payload_units: 0,
+                total_payload_units: 0,
                 avg_actions: 0.0,
             };
         }
         let mut ms: Vec<u64> = records.iter().map(|r| r.ms).collect();
-        let mut tok: Vec<u64> = records.iter().map(|r| r.tokens).collect();
+        let mut units: Vec<u64> = records.iter().map(|r| r.payload_units).collect();
         ms.sort_unstable();
-        tok.sort_unstable();
+        units.sort_unstable();
         let failures = records.iter().filter(|r| !r.ok).count();
-        let total_tokens: u64 = records.iter().map(|r| r.tokens).sum();
+        let total_payload_units: u64 = records.iter().map(|r| r.payload_units).sum();
         let total_actions: u64 = records.iter().map(|r| r.actions).sum();
         Self {
             count: records.len(),
@@ -230,8 +230,8 @@ impl Stats {
             p95_ms: ms[((ms.len() as f64 * 0.95).ceil() as usize - 1).min(ms.len() - 1)],
             max_ms: *ms.last().unwrap(),
             avg_ms: ms.iter().sum::<u64>() / records.len() as u64,
-            p50_tokens: tok[tok.len() / 2],
-            total_tokens,
+            p50_payload_units: units[units.len() / 2],
+            total_payload_units,
             avg_actions: total_actions as f64 / records.len() as f64,
         }
     }
@@ -269,7 +269,7 @@ pub fn log_event(format: LogFormat, level: &str, event: &str, fields: &[(&str, S
 
 #[cfg(test)]
 mod tests {
-    use super::{count_actions, estimate_tokens, MetricRecord, Stats};
+    use super::{count_actions, estimate_payload_units, MetricRecord, Stats};
 
     #[test]
     fn counts_numbered_actions_only() {
@@ -285,11 +285,11 @@ mod tests {
     }
 
     #[test]
-    fn token_estimate_is_four_chars_per_token() {
-        assert_eq!(estimate_tokens(0), 0);
-        assert_eq!(estimate_tokens(4), 1);
-        assert_eq!(estimate_tokens(5), 2);
-        assert_eq!(estimate_tokens(400), 100);
+    fn payload_unit_estimate_is_four_chars_per_unit() {
+        assert_eq!(estimate_payload_units(0), 0);
+        assert_eq!(estimate_payload_units(4), 1);
+        assert_eq!(estimate_payload_units(5), 2);
+        assert_eq!(estimate_payload_units(400), 100);
     }
 
     #[test]
@@ -306,9 +306,9 @@ mod tests {
         assert_eq!(s.p95_ms, 100);
         assert_eq!(s.max_ms, 100);
         assert_eq!(s.avg_ms, 55);
-        // 10 records x 400 chars / 4 chars-per-token = 10 x 100 tokens.
-        assert_eq!(s.total_tokens, 1000);
-        assert_eq!(s.p50_tokens, 100);
+        // 10 records x 400 chars / 4 chars-per-unit = 10 x 100 units.
+        assert_eq!(s.total_payload_units, 1000);
+        assert_eq!(s.p50_payload_units, 100);
         assert_eq!(s.avg_actions, 20.0);
     }
 

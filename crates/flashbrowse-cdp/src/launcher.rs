@@ -29,10 +29,10 @@ use crate::error::CdpError;
 const DEVTOOLS_TIMEOUT_SECS: u64 = 20;
 
 /// Matches Chromium stderr line, e.g.
-/// `DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc-123`
+/// `DevTools listening on <scheme>://127.0.0.1:9222/devtools/browser/abc-123`
 fn devtools_regex() -> Regex {
-    // ws://127.0.0.1:<port>/devtools/browser/<uuid> (also [::1]/localhost on some builds)
-    Regex::new(r"DevTools listening on (ws://[^\s]+/devtools/browser/[a-fA-F0-9-]+)")
+    // Local CDP endpoint reported by Chromium on loopback (WebSocket scheme).
+    Regex::new(r"DevTools listening on (wss?://[^\s]+/devtools/browser/[a-fA-F0-9-]+)")
         .expect("regex is valid")
 }
 
@@ -329,10 +329,30 @@ fn hardened_args(
 
 static PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn profiles_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("flashbrowse").join("profiles");
+            }
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("flashbrowse").join("profiles");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".cache")
+        .join("flashbrowse")
+        .join("profiles")
+}
+
 fn fresh_user_data_dir() -> std::io::Result<PathBuf> {
-    // Secure temp dir: 0700, exclusive-create, symlink-rejecting (H3 fix).
-    // Falls back to hash naming only for the integer suffix; creation is
-    // still O_EXCL via create_new semantics on the DirBuilder mode.
+    // Secure profile dir: 0700, exclusive-create, symlink-rejecting (H3 fix).
+    // Uses an app-controlled cache location (not system temp dir).
     let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut hasher = DefaultHasher::new();
     std::time::SystemTime::now()
@@ -343,13 +363,20 @@ fn fresh_user_data_dir() -> std::io::Result<PathBuf> {
     std::process::id().hash(&mut hasher);
     seq.hash(&mut hasher);
     let hash = hasher.finish();
-    let base = env::temp_dir().join(format!("flashbrowse-{}-{:x}", std::process::id(), hash));
+    let root = profiles_base_dir();
+    create_dir_all(&root)?;
+    let base = root.join(format!("flashbrowse-{}-{:x}", std::process::id(), hash));
     // Try base, then base-N suffixes on collision/symlink.
     for attempt in 0..10u32 {
         let dir = if attempt == 0 {
             base.clone()
         } else {
-            env::temp_dir().join(format!("{}-{}", base.display(), attempt))
+            root.join(format!(
+                "flashbrowse-{}-{:x}-{}",
+                std::process::id(),
+                hash,
+                attempt
+            ))
         };
         // Reject pre-existing symlinks (TOCTOU mitigation).
         if let Ok(md) = std::fs::symlink_metadata(&dir) {
@@ -398,8 +425,8 @@ fn resolve_no_sandbox(opt: Option<bool>) -> bool {
 /// whose pid is gone and that are older than `STALE_PROFILE_SECS`.
 fn cleanup_stale_profiles() {
     const STALE_PROFILE_SECS: u64 = 3600;
-    let tmp = env::temp_dir();
-    let Ok(rd) = std::fs::read_dir(&tmp) else {
+    let root = profiles_base_dir();
+    let Ok(rd) = std::fs::read_dir(&root) else {
         return;
     };
     let now = SystemTime::now();
@@ -457,14 +484,8 @@ pub async fn launch_chrome(opts: LaunchOptions) -> Result<ChromeProcess, CdpErro
         .kill_on_drop(true);
     // Own process group on Unix so shutdown kills grandchildren too (H5).
     #[cfg(unix)]
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
+    {
+        command.process_group(0);
     }
     // Linux: kernel-enforced parent-death signal. If flashbrowse is killed
     // (SIGTERM/SIGKILL/panic), Chromium dies with it - otherwise every
