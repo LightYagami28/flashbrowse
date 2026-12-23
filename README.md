@@ -1,4 +1,5 @@
 # flashbrowse
+![Linguaggio](https://img.shields.io/badge/Linguaggio-Rust-dea584) ![Versione](https://img.shields.io/badge/Versione-1.0.2-blue)
 
 [![CI](https://github.com/LightYagami28/flashbrowse/actions/workflows/ci.yml/badge.svg)](https://github.com/LightYagami28/flashbrowse/actions/workflows/ci.yml)
 [![Release](https://github.com/LightYagami28/flashbrowse/actions/workflows/release.yml/badge.svg)](https://github.com/LightYagami28/flashbrowse/actions/workflows/release.yml)
