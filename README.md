@@ -67,9 +67,9 @@ cargo build --release        # single binary, LTO+strip
 ./target/release/flashbrowse open https://example.com
 ```
 
-Requires a Chromium: use `flashbrowse setup` (managed), a system
-`google-chrome-stable`/`google-chrome`/`chromium` on PATH, or
-`CHROME_PATH=/path/to/chrome`.
+Requires Rust stable (edition 2021) and a Chromium: use `flashbrowse setup`
+(managed), a system `google-chrome-stable`/`google-chrome`/`chromium` on PATH,
+or `CHROME_PATH=/path/to/chrome`.
 
 ---
 
@@ -321,3 +321,6 @@ of an empty tree.
 ## License
 
 Apache-2.0 - the same license as Playwright and Puppeteer. See `LICENSE`.
+
+Contributions: [CONTRIBUTING.md](CONTRIBUTING.md). Security reports:
+[SECURITY.md](SECURITY.md). Release history: [CHANGELOG.md](CHANGELOG.md).
