@@ -4,6 +4,21 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Added
+- `docs/ARCHITECTURE.md`: crate boundaries, runtime flow, network policy,
+  state files and invariants.
+- GitHub issue templates (bug report, feature request) and a pull request
+  template.
+
+### Changed
+- README: real CI and Release badges, table of contents, Status section,
+  install instructions that state the installer downloads upstream release
+  binaries, and links to contributing, security and changelog.
+
+### Fixed
+- `SECURITY.md` no longer links to a private advisory page that is not
+  enabled for this fork; it points to the maintainer contact instead.
+
 ## [1.0.2] - 2026-11-22
 
 ### Added
