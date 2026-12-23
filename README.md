@@ -1,5 +1,7 @@
 # flashbrowse
 
+> Basato su flashbrowse di Nowshad Hossain Rahat (nhrbuilds) (https://github.com/nhrbuilds/flashbrowse), licenza Apache-2.0. Questo repo è la copia standalone mantenuta da Light Yagami.
+
 Industrial-grade, single-binary, headless browser controller and token-compression
 engine written in pure Rust - built for LLM agents.
 
