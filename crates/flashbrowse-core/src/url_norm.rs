@@ -93,25 +93,8 @@ pub fn normalize_url(input: &str) -> Result<String, UrlError> {
         return Err(UrlError::ControlChars);
     }
 
-    if let Some((token, rest)) = split_scheme(t) {
-        let lower = token.to_ascii_lowercase();
-        if KNOWN_SCHEMES.contains(&lower.as_str()) {
-            // Checked before the whitespace test: a `data:` URI may legally
-            // contain spaces, and it must survive untouched.
-            return Ok(t.to_string());
-        }
-        // `C:\path` is a Windows file, not the scheme `c`.
-        if token.len() == 1 && rest.starts_with('\\') {
-            return Err(UrlError::NotAUrl {
-                input: t.to_string(),
-                hint: "use file:///C:/... for local files",
-            });
-        }
-        // `host:port` looks like a scheme. A numeric remainder means the colon
-        // was a port separator, so fall through and treat it as a host.
-        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
-            return Err(UrlError::UnsupportedScheme(lower));
-        }
+    if let Some(url) = resolve_scheme(t)? {
+        return Ok(url);
     }
 
     if t.starts_with('/') || t.starts_with("./") || t.starts_with("../") || t.starts_with('~') {
@@ -128,6 +111,41 @@ pub fn normalize_url(input: &str) -> Result<String, UrlError> {
         });
     }
 
+    build_url(t)
+}
+
+/// Decide the scheme part of the input.
+///
+/// Returns `Some(url)` when the input already names a known scheme and must
+/// be returned untouched, `None` when it still needs a scheme, and an error
+/// when the colon belongs to something that cannot be navigated.
+fn resolve_scheme(t: &str) -> Result<Option<String>, UrlError> {
+    let Some((token, rest)) = split_scheme(t) else {
+        return Ok(None);
+    };
+    let lower = token.to_ascii_lowercase();
+    if KNOWN_SCHEMES.contains(&lower.as_str()) {
+        // Checked before the whitespace test: a `data:` URI may legally
+        // contain spaces, and it must survive untouched.
+        return Ok(Some(t.to_string()));
+    }
+    // `C:\path` is a Windows file, not the scheme `c`.
+    if token.len() == 1 && rest.starts_with('\\') {
+        return Err(UrlError::NotAUrl {
+            input: t.to_string(),
+            hint: "use file:///C:/... for local files",
+        });
+    }
+    // `host:port` looks like a scheme. A numeric remainder means the colon
+    // was a port separator, so fall through and treat it as a host.
+    if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(UrlError::UnsupportedScheme(lower));
+    }
+    Ok(None)
+}
+
+/// Add the scheme for a bare host and check that the result parses.
+fn build_url(t: &str) -> Result<String, UrlError> {
     let authority = host_of(t);
     let scheme = if is_local_host(host_without_port(authority)) {
         "http"
@@ -144,15 +162,19 @@ pub fn normalize_url(input: &str) -> Result<String, UrlError> {
 
     let parsed = Url::parse(&candidate).map_err(|_| UrlError::NotAUrl {
         input: t.to_string(),
-        hint: "expected a host like example.com, or a full URL",
+        hint: expected_host_hint(),
     })?;
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(UrlError::NotAUrl {
             input: t.to_string(),
-            hint: "expected a host like example.com, or a full URL",
+            hint: expected_host_hint(),
         });
     }
     Ok(candidate)
+}
+
+fn expected_host_hint() -> &'static str {
+    "expected a host like example.com, or a full URL"
 }
 
 /// Split `scheme:rest` when `scheme` is syntactically a URI scheme.

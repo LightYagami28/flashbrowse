@@ -4,7 +4,9 @@
 [![Release](https://github.com/LightYagami28/flashbrowse/actions/workflows/release.yml/badge.svg)](https://github.com/LightYagami28/flashbrowse/actions/workflows/release.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-> Basato su flashbrowse di Nowshad Hossain Rahat (nhrbuilds) (https://github.com/nhrbuilds/flashbrowse), licenza Apache-2.0. Questo repo è la copia standalone mantenuta da Light Yagami.
+> Basato su flashbrowse di Nowshad Hossain Rahat (nhrbuilds)
+> (<https://github.com/nhrbuilds/flashbrowse>), licenza Apache-2.0.
+> Questo repo è la copia standalone mantenuta da Light Yagami.
 
 Industrial-grade, single-binary, headless browser controller and token-compression
 engine written in pure Rust - built for LLM agents.
@@ -63,20 +65,24 @@ release binaries from `nhrbuilds/flashbrowse` (this fork publishes no
 releases):
 
 macOS / Linux:
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nhrbuilds/flashbrowse/main/install.sh | sh
+curl -fsSL \
+  https://raw.githubusercontent.com/nhrbuilds/flashbrowse/main/install.sh | sh
 ```
 
 Windows (PowerShell):
+
 ```powershell
 irm https://raw.githubusercontent.com/nhrbuilds/flashbrowse/main/install.ps1 | iex
 ```
 
 Then (browser once - or skip if you already have Chrome):
+
 ```sh
-flashbrowse setup                          # Chrome-for-Testing -> ~/.cache/flashbrowse/chrome (~120MB)
-flashbrowse open https://example.com       # just works
-flashbrowse mcp                            # stdio server for Claude Code / Cursor / Codex
+flashbrowse setup     # managed Chrome (~120 MB, once)
+flashbrowse open https://example.com  # just works
+flashbrowse mcp       # stdio server (Claude Code, Cursor, Codex)
 ```
 
 **No signing or notarization is required.** The install script never sets the
@@ -107,18 +113,18 @@ flashbrowse is not on crates.io, npm or Homebrew.
 ## Commands
 
 ```text
-flashbrowse setup                    # download managed Chrome-for-Testing (~120 MB, once)
+flashbrowse setup                    # managed Chrome (~120 MB, once)
 flashbrowse open <url>               # compressed action tree (ephemeral browser)
 flashbrowse open <url> --session-id s1   # ...and keep the browser alive
 flashbrowse act <id> --session-id s1 --action click --value ...
 flashbrowse dump <url> --format markdown|axtree
 flashbrowse bench <url>              # latency + token self-measurement
-flashbrowse mcp                      # MCP stdio server for Claude Code / Cursor / Codex
+flashbrowse mcp                      # MCP stdio server for agents
 flashbrowse close --session-id s1    # stop a persistent browser
 
 flashbrowse doctor                   # environment diagnostics (exit 1 on failure)
 flashbrowse doctor --json            # same, machine readable
-flashbrowse stats                    # latency / token / error stats from the metrics trail
+flashbrowse stats                    # stats from the metrics trail
 flashbrowse stats --limit 500 --json
 flashbrowse update                   # check for a newer release
 flashbrowse update --check           # report only, no install instructions
@@ -179,7 +185,7 @@ flashbrowse open https://example.com --log-format json
 selected with `FLASHBROWSE_UPDATE_CHANNEL`:
 
 | value | picks |
-|---|---|
+| --- | --- |
 | `stable` (default) | the latest `vX.Y.Z` release |
 | `beta` | the latest `vX.Y.Z-beta*` / `-rc*` |
 | `nightly` | the latest `vX.Y.Z-nightly*` |
@@ -219,8 +225,8 @@ browser processes. Token estimate: 1 token = 4 characters.
 ### Agent loop (the real workload: one browser, N pages)
 
 | | min | median | p95 | max | agent payload |
-|---|---|---|---|---|---|
-| **flashbrowse** | **490 ms** | **524 ms** | **568 ms** | 1579 ms | **1215 tokens** |
+| --- | --- | --- | --- | --- | --- |
+| **flashbrowse** | 490 ms | 524 ms | 568 ms | 1579 ms | **1215 tokens** |
 | Puppeteer | 538 ms | 564 ms | 666 ms | 731 ms | 21817 tokens |
 | Playwright | 541 ms | 579 ms | 786 ms | 843 ms | 8589 tokens |
 
@@ -235,7 +241,7 @@ first open of a session, which spawns Chromium.)
 ### Cold open (a fresh browser per page)
 
 | | min | median | p95 | tokens |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | flashbrowse | 1066 ms | 2066 ms | 2490 ms | 1215 |
 | Puppeteer | 827 ms | 896 ms | 1008 ms | 21555 |
 | Playwright | 884 ms | 1059 ms | 1291 ms | 8589 |
@@ -247,7 +253,7 @@ pays the Chrome spawn, and flashbrowse additionally waits for the page to be
 ### Real sites (tokens, observed)
 
 | URL | flashbrowse | Puppeteer | Playwright | raw HTML |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | example.com | **272 t** | 1358 t | 814 t | 145 t |
 | news.ycombinator.com | **2143 t** | 47 930 t | 19 269 t | 8620 t |
 | github.com | **1719 t** | 40 137 t | 17 102 t | 131 319 t |
@@ -261,7 +267,7 @@ pays the Chrome spawn, and flashbrowse additionally waits for the page to be
 ### Stress suite (`cargo test --workspace`)
 
 | Test | Result |
-|---|---|
+| --- | --- |
 | 50k-node synthetic AXTree | **98.8%** reduction (34.4 MB -> 408 KB) |
 | 20x sequential `open` | avg **234 ms**, p95 283 ms |
 | 100x action storm | avg **286 ms**, p95 347 ms, zero stale IDs |
@@ -294,9 +300,9 @@ CI runs a 5-minute version of the same harness on every push.
 Measured byte shares of a real page load (Chrome `Network.loadingFinished`):
 
 | resource | share | blocked? | why |
-|---|---|---|---|
-| JS | 9-55% | **no** | it hydrates the page we read - blocking it breaks everything |
-| images | 17-42% | **yes** | useless to an LLM agent, and the AX tree keeps the `alt` text either way |
+| --- | --- | --- | --- |
+| JS | 9-55% | **no** | it hydrates the page we read, blocking breaks it |
+| images | 17-42% | **yes** | useless to an agent; the AX tree keeps `alt` |
 | fonts | 2-12% | **yes** | no rendering for us |
 | trackers | ~5% | **yes** | noise + latency |
 | CSS | **1-3%** (18% on HN) | **no** | see below |

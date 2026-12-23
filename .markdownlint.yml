@@ -1,3 +1,10 @@
+MD013:
+  # Table rows are layout, not prose: a wide table is wrapped by the
+  # renderer, not by the source.
+  tables: false
+MD024:
+  # Keep a Changelog repeats "Added"/"Changed"/"Fixed" under every release.
+  siblings_only: true
 MD043:
   headings:
     - "?"

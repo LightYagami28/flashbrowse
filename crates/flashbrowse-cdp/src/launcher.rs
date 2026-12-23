@@ -171,33 +171,52 @@ pub fn find_chrome(explicit: Option<&PathBuf>) -> Result<PathBuf, CdpError> {
         return Err(CdpError::NoChromeBinary { searched });
     }
 
+    if let Some(found) = from_env(&mut searched)
+        .or_else(|| from_preferred_managed(&mut searched))
+        .or_else(|| from_path(&mut searched))
+        .or_else(|| from_platform(&mut searched))
+    {
+        return Ok(found);
+    }
+
+    Err(CdpError::NoChromeBinary { searched })
+}
+
+/// `CHROME_PATH` / `CHROME_BINARY`, when set and pointing at a file.
+fn from_env(searched: &mut Vec<String>) -> Option<PathBuf> {
     for env_key in ["CHROME_PATH", "CHROME_BINARY"] {
-        if let Ok(p) = env::var(env_key) {
-            searched.push(format!("${env_key}: {p}"));
-            let pb = PathBuf::from(&p);
-            if pb.is_file() {
-                return Ok(pb);
+        if let Ok(value) = env::var(env_key) {
+            searched.push(format!("${env_key}: {value}"));
+            let path = PathBuf::from(&value);
+            if path.is_file() {
+                return Some(path);
             }
         }
     }
+    None
+}
 
-    let prefer_managed = std::env::var("FLASHBROWSE_PREFER_MANAGED")
-        .map(|v| {
+fn prefers_managed() -> bool {
+    std::env::var("FLASHBROWSE_PREFER_MANAGED")
+        .map(|value| {
             matches!(
-                v.trim().to_ascii_lowercase().as_str(),
+                value.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             )
         })
-        .unwrap_or(false);
-    if prefer_managed {
-        for cand in managed_chrome_paths() {
-            searched.push(format!("managed: {}", cand.display()));
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
+        .unwrap_or(false)
+}
 
+/// The managed Chrome download, but only when the user asked for it first.
+fn from_preferred_managed(searched: &mut Vec<String>) -> Option<PathBuf> {
+    if !prefers_managed() {
+        return None;
+    }
+    from_managed(searched)
+}
+
+/// Chromium names on PATH, in resolution order.
+fn from_path(searched: &mut Vec<String>) -> Option<PathBuf> {
     for name in [
         "google-chrome-stable",
         "google-chrome",
@@ -205,43 +224,53 @@ pub fn find_chrome(explicit: Option<&PathBuf>) -> Result<PathBuf, CdpError> {
         "chromium-browser",
     ] {
         searched.push(format!("PATH:{name}"));
-        if let Ok(p) = which::which(name) {
-            if p.is_file() {
-                return Ok(p);
+        if let Ok(path) = which::which(name) {
+            if path.is_file() {
+                return Some(path);
             }
         }
     }
+    None
+}
 
+/// Managed download (`flashbrowse setup`) - searched before hardcoded
+/// system paths so a first-run install just works.
+fn from_managed(searched: &mut Vec<String>) -> Option<PathBuf> {
+    for candidate in managed_chrome_paths() {
+        searched.push(format!("managed: {}", candidate.display()));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// OS-specific install locations around the managed download.
+fn from_platform(searched: &mut Vec<String>) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
-    for cand in [
+    for candidate in [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
     ] {
-        searched.push(cand.to_string());
-        let pb = PathBuf::from(cand);
-        if pb.is_file() {
-            return Ok(pb);
+        searched.push(candidate.to_string());
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Some(path);
         }
     }
 
-    // Managed download (`flashbrowse setup`) - searched before hardcoded
-    // system paths so a first-run install just works.
-    for cand in managed_chrome_paths() {
-        searched.push(format!("managed: {}", cand.display()));
-        if cand.is_file() {
-            return Ok(cand);
-        }
+    if let Some(found) = from_managed(searched) {
+        return Some(found);
     }
 
     #[cfg(target_os = "windows")]
-    for cand in windows_chrome_paths() {
-        searched.push(cand.display().to_string());
-        if cand.is_file() {
-            return Ok(cand);
+    for candidate in windows_chrome_paths() {
+        searched.push(candidate.display().to_string());
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
-
-    Err(CdpError::NoChromeBinary { searched })
+    None
 }
 
 /// Managed Chrome paths (installed by `flashbrowse setup`).
@@ -492,9 +521,18 @@ pub async fn launch_chrome(opts: LaunchOptions) -> Result<ChromeProcess, CdpErro
     // interrupted run leaks a browser (measured: 573 orphans).
     #[cfg(target_os = "linux")]
     unsafe {
+        // SAFETY: pre_exec runs in the forked child between fork and exec.
+        // The closure performs one async-signal-safe prctl syscall and, on
+        // failure, only reads errno; it allocates nothing and takes no locks.
         command.pre_exec(|| {
-            // PR_SET_PDEATHSIG = 1
-            if libc::prctl(1, libc::SIGKILL as libc::c_int, 0, 0, 0) != 0 {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_int,
+                0,
+                0,
+                0,
+            ) != 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

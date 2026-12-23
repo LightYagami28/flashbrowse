@@ -100,52 +100,76 @@ fn platform_key() -> &'static str {
 /// falling back to full `chrome` when headless-shell is absent.
 /// Returns `(url, version)`.
 async fn resolve_download(client: &reqwest::Client) -> anyhow::Result<(String, String)> {
-    let meta: Value = client
+    let meta = fetch_metadata(client).await?;
+    let pinned = pinned_version();
+    let (version, downloads) = match pinned {
+        Some(ref want) => pinned_downloads(&meta, want)?,
+        None => stable_downloads(&meta)?,
+    };
+    let platform = require_platform()?;
+    let url = platform_url(&downloads, platform, &version)?;
+    Ok((url, version))
+}
+
+async fn fetch_metadata(client: &reqwest::Client) -> anyhow::Result<Value> {
+    let meta = client
         .get(VERSIONS_URL)
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
-    let pinned = std::env::var("FLASHBROWSE_CHROME_VERSION")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    Ok(meta)
+}
 
-    let (version, downloads) = if let Some(ref want) = pinned {
-        let versions = meta
-            .get("versions")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow::anyhow!("no versions[] in metadata (pin {want})"))?;
-        let entry = versions
-            .iter()
-            .find(|v| v.get("version").and_then(|x| x.as_str()) == Some(want.as_str()))
-            .ok_or_else(|| anyhow::anyhow!("Chrome version {want} not in CFT metadata"))?;
-        let ver = entry
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or(want.as_str())
-            .to_string();
-        let dl = entry
-            .get("downloads")
-            .ok_or_else(|| anyhow::anyhow!("no downloads for pinned version {want}"))?;
-        (ver, dl.clone())
-    } else {
-        let stable = meta
-            .get("channels")
-            .and_then(|c| c.get("Stable"))
-            .ok_or_else(|| anyhow::anyhow!("unexpected metadata shape"))?;
-        let version = stable
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let downloads = stable
-            .get("downloads")
-            .ok_or_else(|| anyhow::anyhow!("no downloads in metadata"))?
-            .clone();
-        (version, downloads)
-    };
+fn pinned_version() -> Option<String> {
+    std::env::var("FLASHBROWSE_CHROME_VERSION")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The pinned Chrome version from the metadata, as `(version, downloads)`.
+fn pinned_downloads(meta: &Value, want: &str) -> anyhow::Result<(String, Value)> {
+    let versions = meta
+        .get("versions")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| anyhow::anyhow!("no versions[] in metadata (pin {want})"))?;
+    let entry = versions
+        .iter()
+        .find(|value| value.get("version").and_then(|x| x.as_str()) == Some(want))
+        .ok_or_else(|| anyhow::anyhow!("Chrome version {want} not in CFT metadata"))?;
+    let version = entry
+        .get("version")
+        .and_then(|value| value.as_str())
+        .unwrap_or(want)
+        .to_string();
+    let downloads = entry
+        .get("downloads")
+        .ok_or_else(|| anyhow::anyhow!("no downloads for pinned version {want}"))?
+        .clone();
+    Ok((version, downloads))
+}
+
+/// The current Stable channel from the metadata, as `(version, downloads)`.
+fn stable_downloads(meta: &Value) -> anyhow::Result<(String, Value)> {
+    let stable = meta
+        .get("channels")
+        .and_then(|channels| channels.get("Stable"))
+        .ok_or_else(|| anyhow::anyhow!("unexpected metadata shape"))?;
+    let version = stable
+        .get("version")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let downloads = stable
+        .get("downloads")
+        .ok_or_else(|| anyhow::anyhow!("no downloads in metadata"))?
+        .clone();
+    Ok((version, downloads))
+}
+
+fn require_platform() -> anyhow::Result<&'static str> {
     let platform = platform_key();
     if platform == "unsupported" {
         let os = std::env::consts::OS;
@@ -155,14 +179,18 @@ async fn resolve_download(client: &reqwest::Client) -> anyhow::Result<(String, S
              Install Chrome manually and pass --chrome-path."
         );
     }
-    // Metadata layout: downloads[kind][] where each entry has `platform` + `url`.
-    // Prefer headless shell (small, headless-only - exactly flashbrowse's needs).
+    Ok(platform)
+}
+
+/// Metadata layout: downloads[kind][] where each entry has `platform` + `url`.
+/// Prefer headless shell (small, headless-only - exactly flashbrowse's needs).
+fn platform_url(downloads: &Value, platform: &str, version: &str) -> anyhow::Result<String> {
     for kind in ["chrome-headless-shell", "chrome"] {
-        if let Some(arr) = downloads.get(kind).and_then(|v| v.as_array()) {
-            for d in arr {
-                if d.get("platform").and_then(|p| p.as_str()) == Some(platform) {
-                    if let Some(url) = d.get("url").and_then(|u| u.as_str()) {
-                        return Ok((url.to_string(), version));
+        if let Some(entries) = downloads.get(kind).and_then(|value| value.as_array()) {
+            for entry in entries {
+                if entry.get("platform").and_then(|value| value.as_str()) == Some(platform) {
+                    if let Some(url) = entry.get("url").and_then(|value| value.as_str()) {
+                        return Ok(url.to_string());
                     }
                 }
             }

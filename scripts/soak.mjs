@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * flashbrowse soak test.
+ * Flashbrowse soak test.
  *
  * Drives a long-running MCP stdio session against a mix of local and real
  * pages, then reports:
@@ -17,7 +17,7 @@
  *   --minutes <n>     how long to soak (default 60)
  *   --url <u>         a URL to include; repeatable
  *   --interval <ms>   pause between iterations (default 250)
- *   --screenshot      include a screenshot tool call every N iterations
+ *   --screenshot <n>  include a screenshot tool call every N iterations
  *   --out <file>      write the JSON report here (default: soak-report.json)
  *   --bin <path>      flashbrowse binary (default: target/release/flashbrowse)
  *   --check-report <file>
@@ -33,96 +33,213 @@
  *     the warm-up window (see memoryGate; a cold process is not a leak)
  */
 
-import { spawn } from "node:child_process";
-import { existsSync, writeFileSync, readFileSync } from "node:fs";
+import { execSync, spawn } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { execSync } from "node:child_process";
+
+// ---------------------------------------------------------------- constants
+
+// Node is argv[0], this script is argv[1], flags start at argv[2].
+const ARGV_SCRIPT_INDEX = 2;
+// A flag and its value occupy two argv slots.
+const FLAG_VALUE_STEP = 2;
+
+const MS_PER_SECOND = 1000;
+const SECONDS_PER_MINUTE = 60;
+const MS_PER_MINUTE = SECONDS_PER_MINUTE * MS_PER_SECOND;
+const SECONDS_PER_HOUR = 3600;
+
+const DEFAULT_MINUTES = 60;
+const DEFAULT_INTERVAL_MS = 250;
+const DEFAULT_SCREENSHOT_EVERY = 20;
+const DEFAULT_ACTION_ID = 1;
+const DEFAULT_URL = "https://example.com";
+const MCP_TIMEOUT_SEC = 180;
+const MCP_TIMEOUT_MS = MCP_TIMEOUT_SEC * MS_PER_SECOND;
+const KILL_GRACE_MS = 5000;
+const PROGRESS_EVERY_MS = 30_000;
+const PROGRESS_TIMER_MS = 5000;
+
+const TOKENS_PER_CHAR = 4;
+const ERROR_TEXT_MAX = 200;
+const ERRORS_REPORT_MAX = 100;
+const DRIFT_TENTH = 10;
+const PARITY_MODULUS = 2;
+const FIT_MIN_POINTS = 3;
+const JSON_INDENT = 2;
+
+const RATIO_DECIMALS = 3;
+const MINUTES_DECIMALS = 1;
+const PERCENT_DECIMALS = 2;
+const PERCENT = 100;
+
+const P50 = 0.5;
+const P95 = 0.95;
+const ERROR_RATE_LIMIT = 0.05;
+const DRIFT_LIMIT = 1.2;
+const MEMORY_RATIO_LIMIT = 1.5;
+const MEMORY_GROWTH_FLOOR_KB = 8192;
+const TREND_R2_MIN = 0.8;
+const WARMUP_MAX_SEC = 60;
+const WARMUP_MIN_SEC = 5;
+const WARMUP_FRACTION = 0.2;
+const WINDOW_MIN_SEC = 10;
+const WINDOW_SLICES = 4;
+
+const EXIT_OK = 0;
+const EXIT_GATE_FAILED = 1;
+const EXIT_USAGE = 2;
 
 // ---------------------------------------------------------------- arguments
 
 function parseArgs(argv) {
   const args = {
-    minutes: 60,
-    urls: [],
-    interval: 250,
-    screenshotEvery: 20,
-    out: "soak-report.json",
     bin: "target/release/flashbrowse",
     checkReport: null,
+    interval: DEFAULT_INTERVAL_MS,
+    minutes: DEFAULT_MINUTES,
+    out: "soak-report.json",
+    screenshotEvery: DEFAULT_SCREENSHOT_EVERY,
+    urls: [],
   };
-  for (let i = 2; i < argv.length; i++) {
-    const a = argv[i];
-    switch (a) {
-      case "--minutes":
-        args.minutes = Number(argv[++i]);
-        break;
-      case "--url":
-        args.urls.push(argv[++i]);
-        break;
-      case "--interval":
-        args.interval = Number(argv[++i]);
-        break;
-      case "--screenshot":
-        args.screenshotEvery = Number(argv[++i]);
-        break;
-      case "--out":
-        args.out = argv[++i];
-        break;
-      case "--bin":
-        args.bin = argv[++i];
-        break;
-      case "--check-report":
-        args.checkReport = argv[++i];
-        break;
-      case "--help":
-        console.log(readFileSync(new URL(import.meta.url)).toString().split("*/")[0]);
-        process.exit(0);
-        break;
-      default:
-        console.error(`unknown flag: ${a}`);
-        process.exit(2);
-    }
+  let index = ARGV_SCRIPT_INDEX;
+  while (index < argv.length) {
+    index = parseFlag(args, argv, index);
   }
-  if (args.urls.length === 0) args.urls.push("https://example.com");
+  if (args.urls.length === 0) {
+    args.urls.push(DEFAULT_URL);
+  }
   return args;
 }
 
+function parseFlag(args, argv, index) {
+  const flag = argv[index];
+  switch (flag) {
+    case "--minutes": {
+      args.minutes = Number(argv[index + 1]);
+      return index + FLAG_VALUE_STEP;
+    }
+    case "--url": {
+      args.urls.push(argv[index + 1]);
+      return index + FLAG_VALUE_STEP;
+    }
+    case "--interval": {
+      args.interval = Number(argv[index + 1]);
+      return index + FLAG_VALUE_STEP;
+    }
+    case "--screenshot": {
+      args.screenshotEvery = Number(argv[index + 1]);
+      return index + FLAG_VALUE_STEP;
+    }
+    case "--out": {
+      args.out = argv[index + 1];
+      return index + FLAG_VALUE_STEP;
+    }
+    case "--bin": {
+      args.bin = argv[index + 1];
+      return index + FLAG_VALUE_STEP;
+    }
+    case "--check-report": {
+      args.checkReport = argv[index + 1];
+      return index + FLAG_VALUE_STEP;
+    }
+    case "--help": {
+      printHelp();
+      process.exit(EXIT_OK);
+      return index;
+    }
+    default: {
+      logError(`unknown flag: ${flag}`);
+      process.exit(EXIT_USAGE);
+      return index;
+    }
+  }
+}
+
+function printHelp() {
+  const source = readFileSync(new URL(import.meta.url)).toString();
+  log(source.split("*/")[0]);
+}
+
+// ---------------------------------------------------------------- output
+
+function writeLine(stream, text) {
+  stream.write(`${text}\n`);
+}
+
+function log(text) {
+  writeLine(process.stdout, text);
+}
+
+function logError(text) {
+  writeLine(process.stderr, text);
+}
+
+function signPrefix(value) {
+  if (value >= 0) {
+    return "+";
+  }
+  return "";
+}
+
+function formatSigned(value, unit) {
+  return `${signPrefix(value)}${value}${unit}`;
+}
+
+function gateLabel(failed) {
+  if (failed) {
+    return " FAIL";
+  }
+  return " ok";
+}
+
+function exitCodeForGate(gate) {
+  if (gate.errorFail || gate.driftFail || gate.memoryFail) {
+    return EXIT_GATE_FAILED;
+  }
+  return EXIT_OK;
+}
+
+// ---------------------------------------------------------------- main
+
 const args = parseArgs(process.argv);
 
-// Re-gate a saved report without spawning anything. Useful when the gate
-// logic changes and old runs have to be re-judged from the same evidence.
+/*
+ * Re-gate a saved report without spawning anything. Useful when the gate
+ * logic changes and old runs have to be re-judged from the same evidence.
+ */
 if (args.checkReport) {
   const path = resolve(args.checkReport);
   const saved = JSON.parse(readFileSync(path, "utf8"));
   const gate = evaluateGates({
-    timeline: saved.timeline,
+    driftRatio: saved.drift?.drift_ratio,
     durationSec: saved.durationSec,
     errorCount: saved.errorCount,
+    timeline: saved.timeline,
     toolCalls: saved.toolCalls,
-    driftRatio: saved.drift?.drift_ratio,
   });
-  const m = gate.memory;
-  const signed = `${m.growth_kb >= 0 ? "+" : ""}${m.growth_kb}kB`;
-  const slope = `${m.slope_kb_per_hour >= 0 ? "+" : ""}${m.slope_kb_per_hour}kB/h`;
-  console.log(`re-checking ${path}`);
-  console.log(
-    `error rate    ${saved.errorCount ?? 0}/${saved.toolCalls ?? 0}${gate.errorFail ? " FAIL" : " ok"}`
+  const memory = gate.memory;
+  log(`re-checking ${path}`);
+  log(
+    `error rate    ${saved.errorCount ?? 0}/${saved.toolCalls ?? 0}` +
+      gateLabel(gate.errorFail)
   );
-  console.log(
-    `latency drift ${saved.drift?.drift_ratio}x${gate.driftFail ? " FAIL" : " ok"}`
+  log(`latency drift ${saved.drift?.drift_ratio}x${gateLabel(gate.driftFail)}`);
+  log(
+    `memory steady ${memory.baseline_kb}kB -> ${memory.end_kb}kB ` +
+      `(${memory.ratio}x, ${formatSigned(memory.growth_kb, "kB")}; ` +
+      `trend ${formatSigned(memory.slope_kb_per_hour, "kB/h")} ` +
+      `r2 ${memory.trend_r2}, cold ${memory.cold_start_kb}kB, ` +
+      `${memory.warmup_sec}s warm-up)${gateLabel(gate.memoryFail)}`
   );
-  console.log(
-    `memory steady ${m.baseline_kb}kB -> ${m.end_kb}kB (${m.ratio}x, ${signed}; trend ${slope} ` +
-      `r2 ${m.trend_r2}, cold ${m.cold_start_kb}kB, ${m.warmup_sec}s warm-up)${gate.memoryFail ? " FAIL" : " ok"}`
-  );
-  process.exit(gate.errorFail || gate.driftFail || gate.memoryFail ? 1 : 0);
+  process.exit(exitCodeForGate(gate));
 }
 
 const BIN = resolve(args.bin);
 if (!existsSync(BIN)) {
-  console.error(`flashbrowse binary not found: ${BIN}`);
-  console.error("build it first: cargo build --release");
-  process.exit(2);
+  logError(`flashbrowse binary not found: ${BIN}`);
+  logError("build it first: cargo build --release");
+  process.exit(EXIT_USAGE);
 }
 
 // ---------------------------------------------------------------- MCP client
@@ -135,65 +252,78 @@ class McpClient {
     this.buffer = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => this.#onData(chunk));
-    child.stderr.on("data", (d) => {
-      if (process.env.SOAK_VERBOSE) process.stderr.write(`[fb] ${d}`);
+    child.stderr.on("data", (data) => {
+      if (process.env.SOAK_VERBOSE) {
+        process.stderr.write(`[fb] ${data}`);
+      }
     });
   }
 
   #onData(chunk) {
     this.buffer += chunk;
-    let idx;
-    while ((idx = this.buffer.indexOf("\n")) >= 0) {
-      const line = this.buffer.slice(0, idx).trim();
-      this.buffer = this.buffer.slice(idx + 1);
-      if (!line) continue;
-      let msg;
+    let newline;
+    while ((newline = this.buffer.indexOf("\n")) >= 0) {
+      const line = this.buffer.slice(0, newline).trim();
+      this.buffer = this.buffer.slice(newline + 1);
+      if (!line) {
+        continue;
+      }
+      let message;
       try {
-        msg = JSON.parse(line);
+        message = JSON.parse(line);
       } catch {
         continue;
       }
-      if (msg.id !== undefined && this.pending.has(msg.id)) {
-        const { resolve: res, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(msg.error.message || "mcp error"));
-        else res(msg.result);
+      if (message.id !== undefined && this.pending.has(message.id)) {
+        const request = this.pending.get(message.id);
+        this.pending.delete(message.id);
+        if (message.error) {
+          request.reject(new Error(message.error.message || "mcp error"));
+        } else {
+          request.resolve(message.result);
+        }
       }
     }
   }
 
   request(method, params) {
-    const id = this.nextId++;
-    const payload = { jsonrpc: "2.0", id, method, params };
-    return new Promise((res, rej) => {
+    const id = this.nextId;
+    this.nextId += 1;
+    const payload = { id, jsonrpc: "2.0", method, params };
+    return new Promise((resolveRequest, rejectRequest) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        rej(new Error(`timeout after 180s: ${method}`));
-      }, 180_000);
+        rejectRequest(
+          new Error(`timeout after ${MCP_TIMEOUT_SEC}s: ${method}`)
+        );
+      }, MCP_TIMEOUT_MS);
       this.pending.set(id, {
-        resolve: (v) => {
+        reject: (error) => {
           clearTimeout(timer);
-          res(v);
+          rejectRequest(error);
         },
-        reject: (e) => {
+        resolve: (value) => {
           clearTimeout(timer);
-          rej(e);
+          resolveRequest(value);
         },
       });
-      this.child.stdin.write(JSON.stringify(payload) + "\n");
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
     });
   }
 
   notify(method, params) {
-    this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    const payload = { jsonrpc: "2.0", method, params };
+    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 }
 
 function textOf(result) {
-  if (!result || !Array.isArray(result.content)) return "";
+  if (!result || !Array.isArray(result.content)) {
+    return "";
+  }
   return result.content
-    .filter((c) => c.type === "text")
-    .map((c) => c.text)
+    .filter((content) => content.type === "text")
+    .map((content) => content.text)
     .join("\n");
 }
 
@@ -202,8 +332,11 @@ function textOf(result) {
 function rssKb(pid) {
   try {
     const status = readFileSync(`/proc/${pid}/status`, "utf8");
-    const m = status.match(/VmRSS:\s+(\d+)\s+kB/);
-    return m ? Number(m[1]) : 0;
+    const match = status.match(/VmRSS:\s+(\d+)\s+kB/);
+    if (!match) {
+      return 0;
+    }
+    return Number(match[1]);
   } catch {
     return 0;
   }
@@ -211,8 +344,14 @@ function rssKb(pid) {
 
 function chromeCount() {
   try {
-    const out = execSync("ps -eo args 2>/dev/null || true", { encoding: "utf8" });
-    return out.split("\n").filter((l) => l.includes("chrome") && l.includes("flashbrowse-")).length;
+    const output = execSync("ps -eo args 2>/dev/null || true", {
+      encoding: "utf8",
+    });
+    return output
+      .split("\n")
+      .filter(
+        (line) => line.includes("chrome") && line.includes("flashbrowse-")
+      ).length;
   } catch {
     return 0;
   }
@@ -220,12 +359,11 @@ function chromeCount() {
 
 function chromeRssKb() {
   try {
-    const out = execSync(
-      "ps -eo pid,rss,args 2>/dev/null || true",
-      { encoding: "utf8" }
-    );
+    const output = execSync("ps -eo pid,rss,args 2>/dev/null || true", {
+      encoding: "utf8",
+    });
     let total = 0;
-    for (const line of out.split("\n")) {
+    for (const line of output.split("\n")) {
       if (line.includes("chrome") && line.includes("flashbrowse-")) {
         const parts = line.trim().split(/\s+/);
         total += Number(parts[1]) || 0;
@@ -239,55 +377,75 @@ function chromeRssKb() {
 
 // ---------------------------------------------------------------- helpers
 
-function percentile(sorted, p) {
-  if (!sorted.length) return 0;
-  const i = Math.min(sorted.length - 1, Math.floor(sorted.length * p));
-  return sorted[i];
+function percentile(sorted, fraction) {
+  if (!sorted.length) {
+    return 0;
+  }
+  const index = Math.min(
+    sorted.length - 1,
+    Math.floor(sorted.length * fraction)
+  );
+  return sorted[index];
 }
 
 function summarize(samples) {
-  if (!samples.length) return { n: 0 };
-  const ms = samples.map((s) => s.ms).sort((a, b) => a - b);
-  const tokens = samples.map((s) => s.tokens).sort((a, b) => a - b);
+  if (!samples.length) {
+    return { n: 0 };
+  }
+  const durations = samples
+    .map((sample) => sample.ms)
+    .sort((left, right) => left - right);
+  const tokens = samples
+    .map((sample) => sample.tokens)
+    .sort((left, right) => left - right);
   return {
+    errors: samples.filter((sample) => !sample.ok).length,
+    max_ms: durations[durations.length - 1] ?? 0,
     n: samples.length,
-    errors: samples.filter((s) => !s.ok).length,
-    p50_ms: percentile(ms, 0.5),
-    p95_ms: percentile(ms, 0.95),
-    max_ms: ms[ms.length - 1] ?? 0,
-    p50_tokens: percentile(tokens, 0.5),
-    total_tokens: tokens.reduce((a, b) => a + b, 0),
+    p50_ms: percentile(durations, P50),
+    p50_tokens: percentile(tokens, P50),
+    p95_ms: percentile(durations, P95),
+    total_tokens: tokens.reduce((sum, value) => sum + value, 0),
   };
 }
 
 // ---------------------------------------------------------------- leak gate
 
 function median(values) {
-  if (!values.length) return 0;
-  const s = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 === 1 ? s[mid] : Math.round((s[mid - 1] + s[mid]) / 2);
+  if (!values.length) {
+    return 0;
+  }
+  const sorted = [...values].sort((left, right) => left - right);
+  const midpoint = Math.floor(sorted.length / PARITY_MODULUS);
+  if (sorted.length % PARITY_MODULUS === 1) {
+    return sorted[midpoint];
+  }
+  return Math.round((sorted[midpoint - 1] + sorted[midpoint]) / PARITY_MODULUS);
 }
 
 function linearFit(points) {
-  const n = points.length;
-  if (n < 3) return { slope_kb_per_sec: 0, r2: 0 };
-  const meanT = points.reduce((a, p) => a + p.t, 0) / n;
-  const meanRss = points.reduce((a, p) => a + p.rssFb, 0) / n;
-  let sxy = 0;
-  let sxx = 0;
-  let syy = 0;
-  for (const p of points) {
-    const dt = p.t - meanT;
-    const dr = p.rssFb - meanRss;
-    sxy += dt * dr;
-    sxx += dt * dt;
-    syy += dr * dr;
+  const count = points.length;
+  if (count < FIT_MIN_POINTS) {
+    return { r2: 0, slope_kb_per_sec: 0 };
   }
-  if (sxx === 0 || syy === 0) return { slope_kb_per_sec: 0, r2: 0 };
+  const meanTime = points.reduce((sum, point) => sum + point.t, 0) / count;
+  const meanRss = points.reduce((sum, point) => sum + point.rssFb, 0) / count;
+  let covariance = 0;
+  let timeVariance = 0;
+  let rssVariance = 0;
+  for (const point of points) {
+    const deltaTime = point.t - meanTime;
+    const deltaRss = point.rssFb - meanRss;
+    covariance += deltaTime * deltaRss;
+    timeVariance += deltaTime * deltaTime;
+    rssVariance += deltaRss * deltaRss;
+  }
+  if (timeVariance === 0 || rssVariance === 0) {
+    return { r2: 0, slope_kb_per_sec: 0 };
+  }
   return {
-    slope_kb_per_sec: sxy / sxx,
-    r2: (sxy * sxy) / (sxx * syy),
+    r2: (covariance * covariance) / (timeVariance * rssVariance),
+    slope_kb_per_sec: covariance / timeVariance,
   };
 }
 
@@ -321,76 +479,119 @@ function linearFit(points) {
  *
  * `cold_start_kb` is reported for context. It is not a gate.
  */
-function memoryGate(timeline, durationSec) {
-  const points = (timeline ?? []).filter((p) => p && p.rssFb > 0);
-  if (points.length === 0) {
-    return {
-      ok: true,
-      evaluated: false,
-      warmup_sec: 0,
-      window_sec: 0,
-      cold_start_kb: 0,
-      baseline_kb: 0,
-      end_kb: 0,
-      growth_kb: 0,
-      ratio: null,
-      slope_kb_per_hour: 0,
-      trend_r2: 0,
-      projected_kb_1h: 0,
-      ratio_fail: false,
-      trend_fail: false,
-    };
-  }
-  const warmupSec = Math.min(60, Math.max(5, Math.round(durationSec * 0.2)));
-  const windowSec = Math.max(10, Math.round((durationSec - warmupSec) / 4));
-  const steady = points.filter((p) => p.t >= warmupSec);
-  const baselinePoints = steady.filter((p) => p.t < warmupSec + windowSec);
-  const endPoints = points.filter((p) => p.t >= durationSec - windowSec);
-  const baselineKb = median(
-    (baselinePoints.length ? baselinePoints : steady.length ? steady : points).map(
-      (p) => p.rssFb
-    )
-  );
-  const endKb = median((endPoints.length ? endPoints : points).map((p) => p.rssFb));
-  const growthKb = endKb - baselineKb;
-  const ratio = baselineKb > 0 ? Number((endKb / baselineKb).toFixed(3)) : null;
-
-  const fit = linearFit(steady.length ? steady : points);
-  const slopePerHour = Math.round(fit.slope_kb_per_sec * 3600);
-  const projectedKb = Math.round(endKb + fit.slope_kb_per_sec * 3600);
-
-  const ratioFail = ratio != null && ratio > 1.5 && growthKb > 8192;
-  const trendFail =
-    fit.r2 >= 0.8 &&
-    fit.slope_kb_per_sec > 0 &&
-    baselineKb > 0 &&
-    projectedKb > baselineKb * 1.5;
-
+function emptyMemoryGate() {
   return {
-    ok: !(ratioFail || trendFail),
-    evaluated: true,
-    warmup_sec: warmupSec,
-    window_sec: windowSec,
-    cold_start_kb: points[0].rssFb,
-    baseline_kb: baselineKb,
-    end_kb: endKb,
-    growth_kb: growthKb,
-    ratio,
-    slope_kb_per_hour: slopePerHour,
-    trend_r2: Number(fit.r2.toFixed(3)),
-    projected_kb_1h: projectedKb,
-    ratio_fail: ratioFail,
-    trend_fail: trendFail,
+    baseline_kb: 0,
+    cold_start_kb: 0,
+    end_kb: 0,
+    evaluated: false,
+    growth_kb: 0,
+    ok: true,
+    projected_kb_1h: 0,
+    ratio: null,
+    ratio_fail: false,
+    slope_kb_per_hour: 0,
+    trend_fail: false,
+    trend_r2: 0,
+    warmup_sec: 0,
+    window_sec: 0,
   };
 }
 
-function evaluateGates({ timeline, durationSec, errorCount, toolCalls, driftRatio }) {
+function windowSizes(durationSec) {
+  const warmupSec = Math.min(
+    WARMUP_MAX_SEC,
+    Math.max(WARMUP_MIN_SEC, Math.round(durationSec * WARMUP_FRACTION))
+  );
+  const windowSec = Math.max(
+    WINDOW_MIN_SEC,
+    Math.round((durationSec - warmupSec) / WINDOW_SLICES)
+  );
+  return { warmupSec, windowSec };
+}
+
+function orPoints(candidate, fallback) {
+  if (candidate.length) {
+    return candidate;
+  }
+  return fallback;
+}
+
+function steadyWindow(points, durationSec) {
+  const { warmupSec, windowSec } = windowSizes(durationSec);
+  const steady = points.filter((point) => point.t >= warmupSec);
+  const baselinePoints = steady.filter(
+    (point) => point.t < warmupSec + windowSec
+  );
+  const endPoints = points.filter(
+    (point) => point.t >= durationSec - windowSec
+  );
+  const baselinePool = orPoints(baselinePoints, steady);
+  const baselineSource = orPoints(baselinePool, points);
+  const baselineKb = median(baselineSource.map((point) => point.rssFb));
+  const endKb = median(orPoints(endPoints, points).map((point) => point.rssFb));
+  return { baselineKb, endKb, steady, warmupSec, windowSec };
+}
+
+function memoryGate(timeline, durationSec) {
+  const points = (timeline ?? []).filter((point) => point && point.rssFb > 0);
+  if (points.length === 0) {
+    return emptyMemoryGate();
+  }
+  const { baselineKb, endKb, steady, warmupSec, windowSec } = steadyWindow(
+    points,
+    durationSec
+  );
+  const growthKb = endKb - baselineKb;
+  let ratio = null;
+  if (baselineKb > 0) {
+    ratio = Number((endKb / baselineKb).toFixed(RATIO_DECIMALS));
+  }
+  const fit = linearFit(orPoints(steady, points));
+  const slopePerHour = Math.round(fit.slope_kb_per_sec * SECONDS_PER_HOUR);
+  const projectedKb = Math.round(
+    endKb + fit.slope_kb_per_sec * SECONDS_PER_HOUR
+  );
+  const ratioFail =
+    ratio != null &&
+    ratio > MEMORY_RATIO_LIMIT &&
+    growthKb > MEMORY_GROWTH_FLOOR_KB;
+  const trendFail =
+    fit.r2 >= TREND_R2_MIN &&
+    fit.slope_kb_per_sec > 0 &&
+    baselineKb > 0 &&
+    projectedKb > baselineKb * MEMORY_RATIO_LIMIT;
+  return {
+    baseline_kb: baselineKb,
+    cold_start_kb: points[0].rssFb,
+    end_kb: endKb,
+    evaluated: true,
+    growth_kb: growthKb,
+    ok: !(ratioFail || trendFail),
+    projected_kb_1h: projectedKb,
+    ratio,
+    ratio_fail: ratioFail,
+    slope_kb_per_hour: slopePerHour,
+    trend_fail: trendFail,
+    trend_r2: Number(fit.r2.toFixed(RATIO_DECIMALS)),
+    warmup_sec: warmupSec,
+    window_sec: windowSec,
+  };
+}
+
+function evaluateGates({
+  driftRatio,
+  durationSec,
+  errorCount,
+  timeline,
+  toolCalls,
+}) {
   const memory = memoryGate(timeline, durationSec);
   return {
-    errorFail: (errorCount ?? 0) > (toolCalls ?? 0) * 0.05,
-    driftFail: driftRatio != null && driftRatio > 1.2,
-    memoryFail: !memory.ok,
+    driftFail: driftRatio != null && driftRatio > DRIFT_LIMIT,
+    errorFail: (errorCount ?? 0) > (toolCalls ?? 0) * ERROR_RATE_LIMIT,
     memory,
+    memoryFail: !memory.ok,
   };
 }
 
@@ -408,95 +609,116 @@ const errors = [];
 
 let iteration = 0;
 const startedAt = Date.now();
-const deadline = startedAt + args.minutes * 60_000;
+const deadline = startedAt + args.minutes * MS_PER_MINUTE;
 
 // Progress printer (one line every 30 s).
 let lastPrint = 0;
+
 function progress() {
   const now = Date.now();
-  if (now - lastPrint < 30_000) return;
+  if (now - lastPrint < PROGRESS_EVERY_MS) {
+    return;
+  }
   lastPrint = now;
-  const elapsedMin = ((now - startedAt) / 60_000).toFixed(1);
-  const s = summarize(samples);
+  const elapsedMin = ((now - startedAt) / MS_PER_MINUTE).toFixed(
+    MINUTES_DECIMALS
+  );
+  const summary = summarize(samples);
   const chrome = chromeCount();
-  console.log(
+  log(
     `[soak ${elapsedMin}m] iters=${iteration} tools=${samples.length} ` +
-      `err=${s.errors ?? 0} p50=${s.p50_ms ?? 0}ms p95=${s.p95_ms ?? 0}ms ` +
-      `tokens=${s.total_tokens ?? 0} chrome_procs=${chrome} ` +
-      `rss_fb=${rssKb(child.pid)}kB rss_chrome=${chromeRssKb()}kB`
+      `err=${summary.errors ?? 0} p50=${summary.p50_ms ?? 0}ms ` +
+      `p95=${summary.p95_ms ?? 0}ms tokens=${summary.total_tokens ?? 0} ` +
+      `chrome_procs=${chrome} rss_fb=${rssKb(child.pid)}kB ` +
+      `rss_chrome=${chromeRssKb()}kB`
   );
 }
-const progressTimer = setInterval(progress, 5_000);
+
+const progressTimer = setInterval(progress, PROGRESS_TIMER_MS);
 
 // Wait for the server to be ready.
 const init = await client.request("initialize", {
-  protocolVersion: "2025-06-18",
   capabilities: {},
   clientInfo: { name: "soak", version: "1.0.0" },
+  protocolVersion: "2025-06-18",
 });
 client.notify("notifications/initialized", {});
 
-console.log(
+log(
   `soak starting: ${args.minutes} min, ${args.urls.length} url(s), ` +
     `interval ${args.interval}ms, pid ${child.pid}`
 );
-console.log(`initialize -> ${JSON.stringify(init?.serverInfo ?? {})}`);
+log(`initialize -> ${JSON.stringify(init?.serverInfo ?? {})}`);
 
 // Action inventory for the current tree.
 function actionIds(tree) {
   const ids = [];
   for (const line of tree.split("\n")) {
-    const m = line.match(/^\s*\[(\d+)\]/);
-    if (m) ids.push(Number(m[1]));
+    const match = line.match(/^\s*\[(\d+)\]/);
+    if (match) {
+      ids.push(Number(match[1]));
+    }
   }
   return ids;
 }
 
-async function timed(tool, argsObj) {
-  const t0 = Date.now();
+function firstActionId(ids, fallback) {
+  if (ids.length) {
+    return ids[0];
+  }
+  return fallback;
+}
+
+async function timed(tool, toolArgs) {
+  const started = Date.now();
   let ok = true;
   let tokens = 0;
-  let err = null;
+  let errorText = null;
   let text = "";
   try {
-    const res = await client.request("tools/call", { name: tool, arguments: argsObj });
-    text = textOf(res);
-    tokens = Math.ceil(text.length / 4);
-    if (res && res.isError) {
+    const result = await client.request("tools/call", {
+      arguments: toolArgs,
+      name: tool,
+    });
+    text = textOf(result);
+    tokens = Math.ceil(text.length / TOKENS_PER_CHAR);
+    if (result && result.isError) {
       ok = false;
-      err = text.slice(0, 200);
+      errorText = text.slice(0, ERROR_TEXT_MAX);
     }
-  } catch (e) {
+  } catch (error) {
     ok = false;
-    err = String(e).slice(0, 200);
+    errorText = String(error).slice(0, ERROR_TEXT_MAX);
   }
   const sample = {
-    tool,
-    ms: Date.now() - t0,
-    tokens,
-    ok,
-    err,
     at: Date.now(),
+    err: errorText,
+    ms: Date.now() - started,
+    ok,
+    tokens,
+    tool,
   };
   samples.push(sample);
   const bucket = perTool.get(tool) ?? [];
   bucket.push(sample);
   perTool.set(tool, bucket);
   if (!ok) {
-    errors.push({ iteration, tool, err });
-    console.error(`[soak] iteration ${iteration} ${tool} FAILED: ${err}`);
+    errors.push({ err: errorText, iteration, tool });
+    logError(`[soak] iteration ${iteration} ${tool} FAILED: ${errorText}`);
   }
-  // The payload text is returned but NOT kept in the sample: the report
-  // stays small and the timeline stays readable.
+  /*
+   * The payload text is returned but NOT kept in the sample: the report
+   * stays small and the timeline stays readable.
+   */
   return { ...sample, text };
 }
 
 let currentUrlIndex = 0;
 
 while (Date.now() < deadline) {
-  iteration++;
+  iteration += 1;
   const url = args.urls[currentUrlIndex % args.urls.length];
-  currentUrlIndex++;
+  currentUrlIndex += 1;
 
   const open = await timed("browser_open", { url });
   progress();
@@ -506,15 +728,15 @@ while (Date.now() < deadline) {
 
   // Exercise a rotating subset of tools against whatever the page offers.
   await timed("browser_act", {
-    action_id: ids.length ? ids[0] : 1,
     action: "scroll",
+    action_id: firstActionId(ids, DEFAULT_ACTION_ID),
     value: "down",
   });
 
   if (ids.length > 1) {
     await timed("browser_act", {
-      action_id: ids[1],
       action: "hover",
+      action_id: ids[1],
     });
   }
 
@@ -527,118 +749,151 @@ while (Date.now() < deadline) {
   progress();
 
   if (args.interval > 0) {
-    await new Promise((r) => setTimeout(r, args.interval));
+    await new Promise((resolveDelay) =>
+      setTimeout(resolveDelay, args.interval)
+    );
   }
 
   const now = Date.now();
   timeline.push({
-    t: Math.round((now - startedAt) / 1000),
-    iteration,
-    samples: samples.length,
     chrome: chromeCount(),
-    rssFb: rssKb(child.pid),
+    iteration,
     rssChrome: chromeRssKb(),
+    rssFb: rssKb(child.pid),
+    samples: samples.length,
+    t: Math.round((now - startedAt) / MS_PER_SECOND),
   });
 }
 
 clearInterval(progressTimer);
-console.log("soak window elapsed; shutting the MCP server down...");
+log("soak window elapsed; shutting the MCP server down...");
 child.stdin.end();
-await new Promise((r) => {
-  child.on("exit", r);
+await new Promise((resolveExit) => {
+  child.on("exit", resolveExit);
   setTimeout(() => {
     child.kill("SIGTERM");
-    r();
-  }, 5000);
+    resolveExit();
+  }, KILL_GRACE_MS);
 });
 
 // ---------------------------------------------------------------- report
 
-const firstTenth = summarize(samples.slice(0, Math.max(1, Math.floor(samples.length / 10))));
-const lastTenth = summarize(samples.slice(-Math.max(1, Math.floor(samples.length / 10))));
-const durationSec = (Date.now() - startedAt) / 1000;
+const tenth = Math.max(1, Math.floor(samples.length / DRIFT_TENTH));
+const firstTenth = summarize(samples.slice(0, tenth));
+const lastTenth = summarize(samples.slice(-tenth));
+const durationSec = (Date.now() - startedAt) / MS_PER_SECOND;
+
+let driftRatio = null;
+if (firstTenth.p50_ms > 0) {
+  driftRatio = Number(
+    (lastTenth.p50_ms / firstTenth.p50_ms).toFixed(RATIO_DECIMALS)
+  );
+}
 
 const report = {
-  startedAt: new Date(startedAt).toISOString(),
-  durationSec: Math.round(durationSec),
-  minutes: Number(args.minutes),
-  urls: args.urls,
-  iterations: iteration,
-  toolCalls: samples.length,
-  throughput_per_sec: Number((samples.length / durationSec).toFixed(3)),
-  overall: summarize(samples),
   drift: {
+    drift_ratio: driftRatio,
     first_tenth_p50_ms: firstTenth.p50_ms,
-    last_tenth_p50_ms: lastTenth.p50_ms,
-    drift_ratio:
-      firstTenth.p50_ms > 0
-        ? Number((lastTenth.p50_ms / firstTenth.p50_ms).toFixed(3))
-        : null,
     first_tenth_p95_ms: firstTenth.p95_ms,
+    last_tenth_p50_ms: lastTenth.p50_ms,
     last_tenth_p95_ms: lastTenth.p95_ms,
   },
-  perTool: Object.fromEntries(
-    [...perTool.entries()].map(([k, v]) => [k, summarize(v)])
-  ),
+  durationSec: Math.round(durationSec),
+  errorCount: errors.length,
+  errors: errors.slice(0, ERRORS_REPORT_MAX),
+  iterations: iteration,
   memory: {
-    rss_flashbrowse_start_kb: timeline[0]?.rssFb ?? 0,
-    rss_flashbrowse_end_kb: timeline.at(-1)?.rssFb ?? 0,
-    rss_chrome_start_kb: timeline[0]?.rssChrome ?? 0,
-    rss_chrome_end_kb: timeline.at(-1)?.rssChrome ?? 0,
     chrome_processes_end: chromeCount(),
     leak_gate: null,
+    rss_chrome_end_kb: timeline.at(-1)?.rssChrome ?? 0,
+    rss_chrome_start_kb: timeline[0]?.rssChrome ?? 0,
+    rss_flashbrowse_end_kb: timeline.at(-1)?.rssFb ?? 0,
+    rss_flashbrowse_start_kb: timeline[0]?.rssFb ?? 0,
   },
-  errors: errors.slice(0, 100),
-  errorCount: errors.length,
+  minutes: Number(args.minutes),
+  overall: summarize(samples),
+  perTool: Object.fromEntries(
+    [...perTool.entries()].map(([toolName, toolSamples]) => [
+      toolName,
+      summarize(toolSamples),
+    ])
+  ),
+  startedAt: new Date(startedAt).toISOString(),
+  throughput_per_sec: Number(
+    (samples.length / durationSec).toFixed(RATIO_DECIMALS)
+  ),
   timeline,
+  toolCalls: samples.length,
+  urls: args.urls,
 };
 
 const gate = evaluateGates({
-  timeline,
+  driftRatio,
   durationSec,
   errorCount: errors.length,
+  timeline,
   toolCalls: samples.length,
-  driftRatio: report.drift.drift_ratio,
 });
 report.memory.leak_gate = gate.memory;
 
-writeFileSync(resolve(args.out), JSON.stringify(report, null, 2));
+writeFileSync(resolve(args.out), JSON.stringify(report, null, JSON_INDENT));
 
-console.log("\n===== SOAK REPORT =====");
-console.log(`duration          ${report.durationSec}s (${report.iterations} iterations)`);
-console.log(`tool calls        ${report.toolCalls} (${report.throughput_per_sec}/s)`);
-console.log(`error rate        ${report.errorCount} (${((report.errorCount / Math.max(1, report.toolCalls)) * 100).toFixed(2)}%)`);
-console.log(`latency p50/p95   ${report.overall.p50_ms}ms / ${report.overall.p95_ms}ms  max ${report.overall.max_ms}ms`);
-console.log(
-  `latency drift     first-tenth p50 ${report.drift.first_tenth_p50_ms}ms -> last-tenth p50 ${report.drift.last_tenth_p50_ms}ms (${report.drift.drift_ratio}x)`
+log("\n===== SOAK REPORT =====");
+log(
+  `duration          ${report.durationSec}s ` +
+    `(${report.iterations} iterations)`
 );
-console.log(`tokens total      ${report.overall.total_tokens}`);
-const mem = gate.memory;
-const memGrowth = `${mem.growth_kb >= 0 ? "+" : ""}${mem.growth_kb}kB`;
-const memSlope = `${mem.slope_kb_per_hour >= 0 ? "+" : ""}${mem.slope_kb_per_hour}kB/h`;
-console.log(
-  `memory fb         cold ${mem.cold_start_kb}kB | steady ${mem.baseline_kb}kB -> ${mem.end_kb}kB ` +
-    `(${mem.ratio}x, ${memGrowth}; trend ${memSlope} r2 ${mem.trend_r2} after ${mem.warmup_sec}s warm-up)`
+log(`tool calls        ${report.toolCalls} (${report.throughput_per_sec}/s)`);
+const errorPercent = (
+  (report.errorCount / Math.max(1, report.toolCalls)) *
+  PERCENT
+).toFixed(PERCENT_DECIMALS);
+log(`error rate        ${report.errorCount} (${errorPercent}%)`);
+log(
+  `latency p50/p95   ${report.overall.p50_ms}ms / ` +
+    `${report.overall.p95_ms}ms  max ${report.overall.max_ms}ms`
 );
-console.log(
-  `memory chrome     ${report.memory.rss_chrome_start_kb}kB -> ${report.memory.rss_chrome_end_kb}kB`
+log(
+  `latency drift     first-tenth p50 ${report.drift.first_tenth_p50_ms}ms -> ` +
+    `last-tenth p50 ${report.drift.last_tenth_p50_ms}ms ` +
+    `(${report.drift.drift_ratio}x)`
 );
-console.log(`chrome procs      ${report.memory.chrome_processes_end} at exit`);
-console.log(`report written    ${resolve(args.out)}`);
+log(`tokens total      ${report.overall.total_tokens}`);
+const memory = gate.memory;
+log(
+  `memory fb         cold ${memory.cold_start_kb}kB | ` +
+    `steady ${memory.baseline_kb}kB -> ${memory.end_kb}kB ` +
+    `(${memory.ratio}x, ${formatSigned(memory.growth_kb, "kB")}; ` +
+    `trend ${formatSigned(memory.slope_kb_per_hour, "kB/h")} ` +
+    `r2 ${memory.trend_r2} after ${memory.warmup_sec}s warm-up)`
+);
+log(
+  `memory chrome     ${report.memory.rss_chrome_start_kb}kB -> ` +
+    `${report.memory.rss_chrome_end_kb}kB`
+);
+log(`chrome procs      ${report.memory.chrome_processes_end} at exit`);
+log(`report written    ${resolve(args.out)}`);
 
-if (gate.errorFail) console.error("soak FAILED: error rate above 5%");
+if (gate.errorFail) {
+  logError(`soak FAILED: error rate above ${ERROR_RATE_LIMIT * PERCENT}%`);
+}
 if (gate.driftFail) {
-  console.error(
-    `soak FAILED: latency drift ${report.drift.drift_ratio}x exceeds 1.2x`
+  logError(
+    `soak FAILED: latency drift ${report.drift.drift_ratio}x ` +
+      `exceeds ${DRIFT_LIMIT}x`
   );
 }
 if (gate.memoryFail) {
-  const why = mem.ratio_fail
-    ? `${mem.ratio}x baseline`
-    : `trend ${memSlope} (r2 ${mem.trend_r2}), projected ${mem.projected_kb_1h}kB after one hour`;
-  console.error(
-    `soak FAILED: flashbrowse RSS grew from ${mem.baseline_kb}kB to ${mem.end_kb}kB ` +
-      `after the ${mem.warmup_sec}s warm-up: ${why}`
+  let reason =
+    `trend ${formatSigned(memory.slope_kb_per_hour, "kB/h")} ` +
+    `(r2 ${memory.trend_r2}), projected ${memory.projected_kb_1h}kB ` +
+    "after one hour";
+  if (memory.ratio_fail) {
+    reason = `${memory.ratio}x baseline`;
+  }
+  logError(
+    `soak FAILED: flashbrowse RSS grew from ${memory.baseline_kb}kB to ` +
+      `${memory.end_kb}kB after the ${memory.warmup_sec}s warm-up: ${reason}`
   );
 }
-process.exit(gate.errorFail || gate.driftFail || gate.memoryFail ? 1 : 0);
+process.exit(exitCodeForGate(gate));

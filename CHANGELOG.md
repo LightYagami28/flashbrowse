@@ -5,23 +5,27 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 ## [Unreleased]
 
 ### Added
+
 - `docs/ARCHITECTURE.md`: crate boundaries, runtime flow, network policy,
   state files and invariants.
 - GitHub issue templates (bug report, feature request) and a pull request
   template.
 
 ### Changed
+
 - README: real CI and Release badges, table of contents, Status section,
   install instructions that state the installer downloads upstream release
   binaries, and links to contributing, security and changelog.
 
 ### Fixed
+
 - `SECURITY.md` no longer links to a private advisory page that is not
   enabled for this fork; it points to the maintainer contact instead.
 
 ## [1.0.2] - 2026-11-22
 
 ### Added
+
 - `open`, `dump`, `bench` and MCP `browser_open` accept a scheme-less URL.
   `flashbrowse open example.com` now works like an address bar: `https://` is
   assumed, local hosts (`localhost:3000`, `127.0.0.1`, `::1`, `*.local`,
@@ -36,7 +40,8 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [1.0.1] - 2026-11-22
 
-### Added
+### Added (resource policy, screenshot, bidi)
+
 - `ResourcePolicy` for network blocking: `agent-default` (default), `text-only`,
   `full-render` (loads images/fonts; tree tokens unchanged). CLI:
   `--resource-policy`, `--full-render` (conflicts with `--text-only`), env
@@ -80,6 +85,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 - CI uploads `doctor --json` on Linux.
 
 ### Fixed (screenshot, policy, navigation)
+
 - `browser_screenshot` no longer burns the full prepare timeout on a page whose
   images are blocked. The readiness check required `naturalWidth > 0`, which a
   permanently broken image never reaches; it now waits on `img.complete`
@@ -116,6 +122,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
   grew from 800 ms to 1200 ms.
 
 ### Fixed (accuracy)
+
 - **Table contents are no longer dropped.** Table rows are now emitted as one
   line per row (`a | b | c`) instead of one line per cell, and the row's own
   accessible name (empty in Chromium) no longer hides the cell text.
@@ -130,6 +137,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 - Unnamed links no longer occupy action IDs in the action map when dropped.
 
 ### Fixed
+
 - `doctor` memory and orphan-browser checks on macOS and Windows.
 - Metrics `record_op` for `setup`, `close`, `bench`, and failed `act` paths.
 - CI soak job Chrome cache key (`ubuntu-latest`, not empty `matrix.os`).
@@ -152,6 +160,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
   report.
 
 ### Security
+
 - `url` 2.5.8 carried RUSTSEC-2026-0592: `Url::origin()` recursed once per
   `blob:` prefix with no depth limit, so a deeply nested `blob:` URL overflowed
   the stack and aborted the process. Bumped to 2.5.9, which takes the inner
@@ -166,6 +175,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
   clean.
 
 ### Changed
+
 - License is **Apache-2.0** (the same license as Playwright and Puppeteer).
   `LICENSE` added; `Cargo.toml` and the README updated.
 
@@ -174,7 +184,8 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 First public release. Single Rust binary, zero Python/Node/JVM, raw CDP over
 WebSocket, AXTree-first compression, native MCP stdio server.
 
-### Added
+### Added (first release)
+
 - `flashbrowse setup`: managed Chrome-for-Testing download
   (`~/.cache/flashbrowse/chrome/`, ~120 MB, once) - no manual Chrome install.
 - MCP stdio server (protocol 2025-06-18, falls back to 2025-03-26 / 2024-11-05)
@@ -196,6 +207,7 @@ WebSocket, AXTree-first compression, native MCP stdio server.
   release workflow for 5 targets.
 
 ### Fixed (correctness)
+
 - `AXNode` now matches the CDP schema exactly (`nodeId`, `backendDOMNodeId`,
   `value`, `ignoredReasons`, `properties`) - the old mapping silently dropped
   every action ID.
@@ -214,6 +226,7 @@ WebSocket, AXTree-first compression, native MCP stdio server.
 - Oversize CDP frames fail their pending calls instead of timing out.
 
 ### Performance
+
 - 3x - 23x fewer agent tokens than Playwright/Puppeteer accessibility
   snapshots (measured against the full tree, `interestingOnly: false`).
 - 1.08x - 1.10x faster than Playwright/Puppeteer on the agent loop
@@ -226,6 +239,7 @@ WebSocket, AXTree-first compression, native MCP stdio server.
 > smaller because the data was missing.
 
 ### Known limits (documented in README)
+
 - Stealth defeats naive bots, not canvas/audio/TLS fingerprinting.
 - MCP `browser_open` is URL-allowlisted (`http`, `https`, `data`, `about:blank`).
 - Markdown extraction is lightweight, not a full Readability port.
