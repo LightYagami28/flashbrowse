@@ -15,10 +15,12 @@ the revision you built so we can tell whether it is already fixed upstream.
 
 ## Reporting a Vulnerability
 
-Do not open a public issue for a security problem. Use GitHub's private
-vulnerability reporting for this fork
-([Report a vulnerability](https://github.com/LightYagami28/flashbrowse/security/advisories/new))
-with:
+Do not open a public issue for a security problem. Contact the maintainer
+privately on GitHub ([@LightYagami28](https://github.com/LightYagami28)); if the
+Security tab of the repository offers "Report a vulnerability", you can use
+GitHub's private vulnerability reporting instead.
+
+Include:
 
 - the affected crate and the exact revision you tested;
 - reproduction steps and a proof of concept, if available;

@@ -1,5 +1,9 @@
 # flashbrowse
 
+[![CI](https://github.com/LightYagami28/flashbrowse/actions/workflows/ci.yml/badge.svg)](https://github.com/LightYagami28/flashbrowse/actions/workflows/ci.yml)
+[![Release](https://github.com/LightYagami28/flashbrowse/actions/workflows/release.yml/badge.svg)](https://github.com/LightYagami28/flashbrowse/actions/workflows/release.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 > Basato su flashbrowse di Nowshad Hossain Rahat (nhrbuilds) (https://github.com/nhrbuilds/flashbrowse), licenza Apache-2.0. Questo repo è la copia standalone mantenuta da Light Yagami.
 
 Industrial-grade, single-binary, headless browser controller and token-compression
@@ -28,7 +32,35 @@ crates/flashbrowse-cli    CLI binary (`flashbrowse`)
 scripts/soak.mjs          long-running soak/load harness
 ```
 
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for crate boundaries and
+runtime flow, and `AGENTS.md` for the invariants that must not regress.
+
+## Status
+
+Standalone copy of upstream flashbrowse, maintained by Light Yagami. The
+workspace version is 1.0.2 (`Cargo.toml`). This fork has no published GitHub
+releases yet, so the installer below downloads the upstream release binaries.
+CI (build, test, soak, audit) and the release workflow are defined in
+`.github/workflows/`.
+
+## Contents
+
+- [Install](#install-one-script)
+- [Build from source](#build-from-source)
+- [Commands](#commands)
+- [Observability](#observability)
+- [Benchmarks](#benchmarks)
+- [Contributing](#contributing)
+- [Security](#security)
+- [Changelog](#changelog)
+- [Credits](#credits)
+- [License](#license)
+
 ## Install (one script)
+
+The install scripts in this repository download the latest **upstream**
+release binaries from `nhrbuilds/flashbrowse` (this fork publishes no
+releases):
 
 macOS / Linux:
 ```sh
@@ -47,21 +79,17 @@ flashbrowse open https://example.com       # just works
 flashbrowse mcp                            # stdio server for Claude Code / Cursor / Codex
 ```
 
-Or with Cargo, straight from this repository (flashbrowse is not on
-crates.io, npm or Homebrew yet):
-```sh
-cargo install --locked --git https://github.com/nhrbuilds/flashbrowse flashbrowse-cli
-```
-
-**No signing or notarization is required.** The install script and
-`cargo install` never set the macOS quarantine attribute (Gatekeeper only
-blocks files that a *browser* marked; the installer clears it for you). See
-`RELEASE.md` for the details.
+**No signing or notarization is required.** The install script never sets the
+macOS quarantine attribute (Gatekeeper only blocks files that a *browser*
+marked; the installer clears it for you). See `RELEASE.md` for the details.
 
 ## Build from source
 
+Build this fork (same commands CI runs):
+
 ```sh
-git clone https://github.com/nhrbuilds/flashbrowse
+git clone https://github.com/LightYagami28/flashbrowse
+cd flashbrowse
 cargo build --release        # single binary, LTO+strip
 ./target/release/flashbrowse setup
 ./target/release/flashbrowse open https://example.com
@@ -70,6 +98,9 @@ cargo build --release        # single binary, LTO+strip
 Requires Rust stable (edition 2021) and a Chromium: use `flashbrowse setup`
 (managed), a system `google-chrome-stable`/`google-chrome`/`chromium` on PATH,
 or `CHROME_PATH=/path/to/chrome`.
+
+Upstream is built the same way from `https://github.com/nhrbuilds/flashbrowse`.
+flashbrowse is not on crates.io, npm or Homebrew.
 
 ---
 
@@ -317,6 +348,28 @@ of an empty tree.
 - A one-off snapshot where a partially rendered page is acceptable.
 
 ---
+
+## Contributing
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request:
+development setup, crate ownership, commit style and the checks that must
+pass (`cargo fmt`, `cargo clippy`, `cargo test`, plus the soak smoke run).
+
+## Security
+
+Do not open a public issue for a vulnerability. See [`SECURITY.md`](SECURITY.md)
+for the supported versions and how to reach the maintainer privately.
+
+## Changelog
+
+User-visible changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
+
+## Credits
+
+- Original project: [flashbrowse](https://github.com/nhrbuilds/flashbrowse) by
+  Nowshad Hossain Rahat ([nhrbuilds](https://github.com/nhrbuilds)).
+- Standalone copy maintained by
+  [LightYagami28](https://github.com/LightYagami28).
 
 ## License
 
