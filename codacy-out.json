@@ -1,0 +1,42 @@
+  Pipeline started
+  Starting tool execution
+  Starting analysis (markdownlint, 13 files)
+  Analysis complete (markdownlint, 29 issues, 1 errors, 1.7s)
+  Starting analysis (ESLint9, 2 files)
+  Using project ESLint (ESLint9, v9.39.5)
+  Analysis complete (ESLint9, 0 issues, 1 errors, 0.7s)
+  Pipeline complete (29 issues, 2 errors, 16.0s)
+
+Analysis complete: 29 issues found
+2 tools ran in 16s 44ms
+2 errors occurred
+12 fixable with --fix
+
+[90mÔöîÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö¼ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö¼ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö¼ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö¼ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö¼ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö¼ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÉ[39m
+[90mÔöé[39m[37m[1m Tool         [22m[39m[90mÔöé[39m[37m[1m Version [22m[39m[90mÔöé[39m[37m[1m Install [22m[39m[90mÔöé[39m[37m[1m Configuration       [22m[39m[90mÔöé[39m[37m[1m Files [22m[39m[90mÔöé[39m[37m[1m Issues [22m[39m[90mÔöé[39m[37m[1m Duration [22m[39m[90mÔöé[39m
+[90mÔö£ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöñ[39m
+[90mÔöé[39m ESLint 9     [90mÔöé[39m 9.39.5  [90mÔöé[39m global  [90mÔöé[39m ./eslint.config.mjs [90mÔöé[39m 2     [90mÔöé[39m 0      [90mÔöé[39m 684ms    [90mÔöé[39m
+[90mÔö£ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö╝ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöñ[39m
+[90mÔöé[39m markdownlint [90mÔöé[39m 0.41.1  [90mÔöé[39m codacy  [90mÔöé[39m ./.markdownlint.yml [90mÔöé[39m 13    [90mÔöé[39m 29     [90mÔöé[39m 1s 739ms [90mÔöé[39m
+[90mÔööÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö┤ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö┤ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö┤ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö┤ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö┤ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ[39m[90mÔö┤ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÿ[39m
+
+Pipeline timing:
+  Availability checks    2s 181ms
+  File discovery         10s 706ms
+  File routing & config  1ms
+  Tool execution         2s 473ms
+  Other                  683ms
+
+Pattern Summary
+ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
+
+WARNING ÔÇö Best Practice
+  Avoid Multiple Headings with the Same Content (markdownlint)   3 issues  in 1 file
+
+MINOR ÔÇö Code Style
+  Enforce Maximum Line Length (markdownlint)                    14 issues  in 2 files
+  Enforce Headings Surrounded by Blank Lines (markdownlint)      7 issues  in 2 files
+  Enforce Lists Surrounded by Blank Lines (markdownlint)         5 issues  in 1 file
+
+
+Analysis results stored in D:\repo\flashbrowse\json

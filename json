@@ -1,0 +1,158 @@
+
+CHANGELOG.md  3 issues
+  27 | ### Added
+   ↳ [Warning] | BestPractice | markdownlint_MD024
+     Multiple headings with the same content
+  139 | ### Fixed
+   ↳ [Warning] | BestPractice | markdownlint_MD024
+     Multiple headings with the same content
+  177 | ### Changed
+   ↳ [Warning] | BestPractice | markdownlint_MD024
+     Multiple headings with the same content
+
+docs\ARCHITECTURE.md  4 issues
+  11 | | `flashbrowse-cdp` | Raw CDP JSON-RPC over WebSocket, browser launcher, transport, protocol types. ...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 158
+  12 | | `flashbrowse-bidi` | Firefox BiDi groundwork: binary discovery and launch. Production sessions rem...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 113
+  13 | | `flashbrowse-core` | `BrowserSession`, the `BrowserDriver`/`CdpDriver` seam, accessibility tree co...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 204
+  15 | | `flashbrowse-cli` | CLI commands (`flashbrowse`) and persistent session files. |
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 82
+
+README.md  1 issue
+  1 | # flashbrowse
+   ↳ [Info] | CodeStyle | markdownlint_MD022
+     Headings should be surrounded by blank lines: Expected: 1; Actual: 0; Below
+     fix (safe)
+
+ROADMAP.md  21 issues
+  8 | Browser headless e motore di compressione dei token per agenti, in un solo binario Rust con server M...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 157
+  11 | - 1.0.1 e 1.0.2 (2026-11-22): `ResourcePolicy` per il blocco della rete (`agent-default`, `text-only...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 295
+  12 | - 1.0.2 accetta URL senza schema in `open`, `dump`, `bench` e nel tool MCP `browser_open`, con norma...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 168
+  13 | - Documentazione e repo: `docs/ARCHITECTURE.md`, template issue e PR, README con badge CI e Release ...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 153
+  18 | - 23 branch di lavoro aperti sul fork oltre a `main` (24 ref in totale), molti `fix/...` senza PR.
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 98
+  19 | - `flashbrowse-bidi`: scoperta di Firefox e controllo informativo in `doctor`; le sessioni BiDi non ...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 122
+  22 | 1. Fare pulizia dei branch: riprendere i fix ancora validi con una PR per ciascuno e archiviare gli ...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 106
+  23 | 2. Prima release GitHub del fork: oggi l'installer scarica i binari della release upstream.
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 91
+  26 | 5. Controllare le major arretrate del workspace con `cargo outdated` e aggiornare dove serve.
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 93
+  36 | - Attribuzione all'autore originale già nel README (Nowshad Hossain Rahat, Apache-2.0): va mantenuta...
+   ↳ [Info] | CodeStyle | markdownlint_MD013
+     Line length: Expected: 80; Actual: 120
+  7 | ## Obiettivo
+   ↳ [Info] | CodeStyle | markdownlint_MD022
+     Headings should be surrounded by blank lines: Expected: 1; Actual: 0; Below
+     fix (safe)
+  10 | ## Fatto recente
+   ↳ [Info] | CodeStyle | markdownlint_MD022
+     Headings should be surrounded by blank lines: Expected: 1; Actual: 0; Below
+     fix (safe)
+  16 | ## In corso
+   ↳ [Info] | CodeStyle | markdownlint_MD022
+     Headings should be surrounded by blank lines: Expected: 1; Actual: 0; Below
+     fix (safe)
+  21 | ## Prossimi passi
+   ↳ [Info] | CodeStyle | markdownlint_MD022
+     Headings should be surrounded by blank lines: Expected: 1; Actual: 0; Below
+     fix (safe)
+  28 | ## Problemi noti
+   ↳ [Info] | CodeStyle | markdownlint_MD022
+     Headings should be surrounded by blank lines: Expected: 1; Actual: 0; Below
+     fix (safe)
+  34 | ## Blocchi
+   ↳ [Info] | CodeStyle | markdownlint_MD022
+     Headings should be surrounded by blank lines: Expected: 1; Actual: 0; Below
+     fix (safe)
+  11 | - 1.0.1 e 1.0.2 (2026-11-22): `ResourcePolicy` per il blocco della rete (`agent-default`, `text-only...
+   ↳ [Info] | CodeStyle | markdownlint_MD032
+     Lists should be surrounded by blank lines
+     fix (safe)
+       - - 1.0.1 e 1.0.2 (2026-11-22): `ResourcePolicy` per il blocco della rete (`agent-default`, `text-only...
+       + 
+       + - 1.0.1 e 1.0.2 (2026-11-22): `ResourcePolicy` per il blocco della rete (`agent-default`, `text-only...
+  17 | - Nessuna PR aperta.
+   ↳ [Info] | CodeStyle | markdownlint_MD032
+     Lists should be surrounded by blank lines
+     fix (safe)
+       - - Nessuna PR aperta.
+       + 
+       + - Nessuna PR aperta.
+  22 | 1. Fare pulizia dei branch: riprendere i fix ancora validi con una PR per ciascuno e archiviare gli ...
+   ↳ [Info] | CodeStyle | markdownlint_MD032
+     Lists should be surrounded by blank lines
+     fix (safe)
+       - 1. Fare pulizia dei branch: riprendere i fix ancora validi con una PR per ciascuno e archiviare gli ...
+       + 
+       + 1. Fare pulizia dei branch: riprendere i fix ancora validi con una PR per ciascuno e archiviare gli ...
+  29 | - Stealth: batte i bot semplici, non il fingerprinting determinato (Canvas/Audio/TLS).
+   ↳ [Info] | CodeStyle | markdownlint_MD032
+     Lists should be surrounded by blank lines
+     fix (safe)
+       - - Stealth: batte i bot semplici, non il fingerprinting determinato (Canvas/Audio/TLS).
+       + 
+       + - Stealth: batte i bot semplici, non il fingerprinting determinato (Canvas/Audio/TLS).
+  35 | - Decisione di Light su quali dei 23 branch riprendere e quali abbandonare.
+   ↳ [Info] | CodeStyle | markdownlint_MD032
+     Lists should be surrounded by blank lines
+     fix (safe)
+       - - Decisione di Light su quali dei 23 branch riprendere e quali abbandonare.
+       + 
+       + - Decisione di Light su quali dei 23 branch riprendere e quali abbandonare.
+
+
+Errors:
+  [markdownlint/toolConfig] Failed to read config file D:\repo\flashbrowse\.markdownlint.yml: Unable to parse 'D:\repo\flashbrowse\.markdownlint.yml'; Parser 0: Unexpected token 'M', "MD013: "... is not valid JSON
+  [ESLint 9/toolConfig] Local ESLint configuration file "D:\repo\flashbrowse\eslint.config.mjs" failed to load. This usually means the config imports plugins or presets that are not installed in the project (install the project's dependencies, e.g. `npm install` o…
+
+Analysis complete: 29 issues found
+2 tools ran in 16s 44ms
+2 errors occurred
+12 fixable with --fix
+
+[90m┌──────────────[39m[90m┬─────────[39m[90m┬─────────[39m[90m┬─────────────────────[39m[90m┬───────[39m[90m┬────────[39m[90m┬──────────┐[39m
+[90m│[39m[37m[1m Tool         [22m[39m[90m│[39m[37m[1m Version [22m[39m[90m│[39m[37m[1m Install [22m[39m[90m│[39m[37m[1m Configuration       [22m[39m[90m│[39m[37m[1m Files [22m[39m[90m│[39m[37m[1m Issues [22m[39m[90m│[39m[37m[1m Duration [22m[39m[90m│[39m
+[90m├──────────────[39m[90m┼─────────[39m[90m┼─────────[39m[90m┼─────────────────────[39m[90m┼───────[39m[90m┼────────[39m[90m┼──────────┤[39m
+[90m│[39m ESLint 9     [90m│[39m 9.39.5  [90m│[39m global  [90m│[39m ./eslint.config.mjs [90m│[39m 2     [90m│[39m 0      [90m│[39m 684ms    [90m│[39m
+[90m├──────────────[39m[90m┼─────────[39m[90m┼─────────[39m[90m┼─────────────────────[39m[90m┼───────[39m[90m┼────────[39m[90m┼──────────┤[39m
+[90m│[39m markdownlint [90m│[39m 0.41.1  [90m│[39m codacy  [90m│[39m ./.markdownlint.yml [90m│[39m 13    [90m│[39m 29     [90m│[39m 1s 739ms [90m│[39m
+[90m└──────────────[39m[90m┴─────────[39m[90m┴─────────[39m[90m┴─────────────────────[39m[90m┴───────[39m[90m┴────────[39m[90m┴──────────┘[39m
+
+Pipeline timing:
+  Availability checks    2s 181ms
+  File discovery         10s 706ms
+  File routing & config  1ms
+  Tool execution         2s 473ms
+  Other                  683ms
+
+Pattern Summary
+───────────────
+
+WARNING — Best Practice
+  Avoid Multiple Headings with the Same Content (markdownlint)   3 issues  in 1 file
+
+MINOR — Code Style
+  Enforce Maximum Line Length (markdownlint)                    14 issues  in 2 files
+  Enforce Headings Surrounded by Blank Lines (markdownlint)      7 issues  in 2 files
+  Enforce Lists Surrounded by Blank Lines (markdownlint)         5 issues  in 1 file
