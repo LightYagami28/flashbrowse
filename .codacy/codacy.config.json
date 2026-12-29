@@ -23,7 +23,7 @@
   "tools": [
     {
       "toolId": "markdownlint",
-      "localConfigurationFile": ".markdownlint.yml",
+      "localConfigurationFile": ".markdownlint.json",
       "useLocalConfigurationFile": true,
       "patterns": []
     },
