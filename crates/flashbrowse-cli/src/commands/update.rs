@@ -41,9 +41,7 @@ impl Channel {
     /// Does a release tag match this channel?
     pub fn matches(&self, tag: &str) -> bool {
         match self {
-            Channel::Stable => {
-                !tag.contains("beta") && !tag.contains("nightly") && !tag.contains("rc")
-            }
+            Channel::Stable => is_stable_tag(tag),
             Channel::Beta => tag.contains("beta") || tag.contains("rc"),
             Channel::Nightly => tag.contains("nightly"),
             Channel::Off => false,
@@ -61,6 +59,10 @@ impl Channel {
     }
 }
 
+fn is_stable_tag(tag: &str) -> bool {
+    !tag.contains("beta") && !tag.contains("nightly") && !tag.contains("rc")
+}
+
 /// Latest release info.
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
@@ -75,12 +77,17 @@ pub async fn latest_release(channel: Channel) -> Result<ReleaseInfo, String> {
     if channel == Channel::Off {
         return Err("update channel is 'off'".to_string());
     }
+    let list = fetch_releases().await?;
+    select_release(&list, channel).ok_or_else(|| format!("no {} release found", channel.name()))
+}
+
+async fn fetch_releases() -> Result<Vec<Value>, String> {
     let client = reqwest::Client::builder()
         .user_agent("flashbrowse-update/1.0")
         .build()
         .map_err(|e| e.to_string())?;
     let url = "https://api.github.com/repos/nhrbuilds/flashbrowse/releases";
-    let list: Vec<Value> = client
+    client
         .get(url)
         .send()
         .await
@@ -89,28 +96,29 @@ pub async fn latest_release(channel: Channel) -> Result<ReleaseInfo, String> {
         .map_err(|e| e.to_string())?
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+fn select_release(list: &[Value], channel: Channel) -> Option<ReleaseInfo> {
     for rel in list {
-        let Some(tag) = rel.get("tag_name").and_then(|t| t.as_str()) else {
-            continue;
-        };
+        let tag = rel.get("tag_name").and_then(|t| t.as_str())?;
         if rel.get("draft").and_then(|d| d.as_bool()).unwrap_or(false) {
             continue;
         }
         if !channel.matches(tag) {
             continue;
         }
-        let html = rel
+        let url = rel
             .get("html_url")
             .and_then(|u| u.as_str())
             .unwrap_or("https://github.com/nhrbuilds/flashbrowse/releases")
             .to_string();
-        return Ok(ReleaseInfo {
+        return Some(ReleaseInfo {
             tag: tag.to_string(),
-            url: html,
+            url,
         });
     }
-    Err(format!("no {} release found", channel.name()))
+    None
 }
 
 /// Compare semver-ish tags. Returns `true` when `candidate` is newer.

@@ -22,20 +22,41 @@ pub fn resolve_resource_policy(
     if text_only && full_render {
         anyhow::bail!("--text-only and --full-render are mutually exclusive");
     }
+    let explicit_policy = parse_explicit(explicit)?;
+    let shorthand = shorthand_policy(full_render, text_only);
+    reject_conflict(explicit_policy, shorthand)?;
+    if let Some(p) = explicit_policy.or(shorthand) {
+        return Ok(p);
+    }
+    if let Some(s) = env {
+        return s.parse::<ResourcePolicy>().map_err(anyhow::Error::msg);
+    }
+    Ok(ResourcePolicy::AgentDefault)
+}
 
-    // An explicit --resource-policy always wins, but it must not contradict
-    // a shorthand the user also passed.
-    let explicit_policy = match explicit {
-        Some(s) => Some(s.parse::<ResourcePolicy>().map_err(anyhow::Error::msg)?),
-        None => None,
-    };
-    let shorthand = if full_render {
-        Some(ResourcePolicy::FullRender)
-    } else if text_only {
-        Some(ResourcePolicy::TextOnly)
-    } else {
-        None
-    };
+fn parse_explicit(explicit: Option<&str>) -> anyhow::Result<Option<ResourcePolicy>> {
+    match explicit {
+        Some(s) => Ok(Some(
+            s.parse::<ResourcePolicy>().map_err(anyhow::Error::msg)?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn shorthand_policy(full_render: bool, text_only: bool) -> Option<ResourcePolicy> {
+    if full_render {
+        return Some(ResourcePolicy::FullRender);
+    }
+    if text_only {
+        return Some(ResourcePolicy::TextOnly);
+    }
+    None
+}
+
+fn reject_conflict(
+    explicit_policy: Option<ResourcePolicy>,
+    shorthand: Option<ResourcePolicy>,
+) -> anyhow::Result<()> {
     if let (Some(a), Some(b)) = (explicit_policy, shorthand) {
         if a != b {
             anyhow::bail!(
@@ -45,16 +66,7 @@ pub fn resolve_resource_policy(
             );
         }
     }
-    if let Some(p) = explicit_policy {
-        return Ok(p);
-    }
-    if let Some(p) = shorthand {
-        return Ok(p);
-    }
-    if let Some(s) = env {
-        return s.parse::<ResourcePolicy>().map_err(anyhow::Error::msg);
-    }
-    Ok(ResourcePolicy::AgentDefault)
+    Ok(())
 }
 
 #[cfg(test)]
