@@ -40,22 +40,32 @@ pub async fn run(
     resource_policy: ResourcePolicy,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
+    let targets = resolve_targets(urls, started)?;
+    print_header();
+    let any_fail = run_targets(&targets, chrome_path, resource_policy).await;
+    let joined = targets.join(",");
+    let err = if any_fail {
+        Some("one or more targets failed".to_string())
+    } else {
+        None
+    };
+    observability::record_op("bench", &joined, started, None, !any_fail, err);
+    Ok(())
+}
+
+fn resolve_targets(urls: Vec<String>, started: std::time::Instant) -> anyhow::Result<Vec<String>> {
     let targets: Vec<String> = if urls.is_empty() {
         DEFAULT_URLS.iter().map(|s| s.to_string()).collect()
     } else {
         urls
     };
-    // Resolve every target before the first browser launches: a typo should
-    // fail once, not once per row after paying for a browser each time.
-    let targets: Vec<String> = match targets
+    match targets
         .iter()
         .map(|u| normalize_url(u))
         .collect::<Result<Vec<_>, _>>()
     {
-        Ok(resolved) => resolved,
+        Ok(resolved) => Ok(resolved),
         Err(e) => {
-            // Record the failure like `open` and `dump` do: every operation
-            // must leave a trace in metrics.jsonl.
             observability::record_op(
                 "bench",
                 &targets.join(","),
@@ -64,10 +74,12 @@ pub async fn run(
                 false,
                 Some(e.to_string()),
             );
-            return Err(anyhow::anyhow!("{e}"));
+            Err(anyhow::anyhow!("{e}"))
         }
-    };
+    }
+}
 
+fn print_header() {
     println!(
         "{:<38} {:>10} {:>12} {:>10} {:>10}",
         "URL", "Raw HTML", "AXTree", "Latency", "RSS"
@@ -76,48 +88,48 @@ pub async fn run(
         "{:-<38} {:-<10} {:-<12} {:-<10} {:-<10}",
         "", "", "", "", ""
     );
+}
 
+async fn run_targets(
+    targets: &[String],
+    chrome_path: Option<PathBuf>,
+    resource_policy: ResourcePolicy,
+) -> bool {
     let mut any_fail = false;
-    for url in &targets {
+    for url in targets {
         match bench_one(url, chrome_path.clone(), resource_policy).await {
-            Ok(row) => println!(
-                "{:<38} {:>8}t {:>10}t {:>8}ms {:>7}{}",
-                trim_url(url),
-                row.raw_units,
-                row.ax_units,
-                row.latency_ms,
-                row.rss_mb
-                    .map(|m| format!("{m:.0}M"))
-                    .unwrap_or_else(|| "n/a".to_string()),
-                if row.raw_units > 0 && row.ax_units > 0 {
-                    format!(
-                        "  ({:.0}% reduction)",
-                        (1.0 - row.ax_units as f64 / row.raw_units as f64) * 100.0
-                    )
-                } else {
-                    String::new()
-                }
-            ),
+            Ok(row) => print_row(url, &row),
             Err(e) => {
                 any_fail = true;
                 println!("{:<38} FAIL: {e}", trim_url(url));
             }
         }
     }
-    let joined = targets.join(",");
-    observability::record_op(
-        "bench",
-        &joined,
-        started,
-        None,
-        !any_fail,
-        if any_fail {
-            Some("one or more targets failed".to_string())
-        } else {
-            None
-        },
+    any_fail
+}
+
+fn print_row(url: &str, row: &BenchRow) {
+    let rss = row
+        .rss_mb
+        .map(|m| format!("{m:.0}M"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let reduction = if row.raw_units > 0 && row.ax_units > 0 {
+        format!(
+            "  ({:.0}% reduction)",
+            (1.0 - row.ax_units as f64 / row.raw_units as f64) * 100.0
+        )
+    } else {
+        String::new()
+    };
+    println!(
+        "{:<38} {:>8}t {:>10}t {:>8}ms {:>7}{}",
+        trim_url(url),
+        row.raw_units,
+        row.ax_units,
+        row.latency_ms,
+        rss,
+        reduction
     );
-    Ok(())
 }
 
 struct BenchRow {
