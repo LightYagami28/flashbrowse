@@ -6,7 +6,7 @@
 //!
 //! Pin the CFT version with env `FLASHBROWSE_CHROME_VERSION` (e.g. `131.0.6778.85`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -224,82 +224,14 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
     let (url, version) = resolve_download(&client).await?;
     eprintln!("chrome-headless-shell {version} <- {url}");
 
-    // Download zip streaming to a unique temp file (symlink-safe: O_EXCL
-    // semantics via create_new, and a per-pid name so concurrent runs
-    // cannot clobber each other).
     std::fs::create_dir_all(&dir)?;
-    let tmp_zip = dir.join(format!(
-        ".flashbrowse-chrome-{}-{}.zip",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let cleanup = || {
+    let tmp_zip = tmp_zip_path(&dir);
+    if let Err(e) = download_zip(&client, &url, &tmp_zip).await {
         let _ = std::fs::remove_file(&tmp_zip);
-    };
-    let download = async {
-        let resp = client.get(&url).send().await?.error_for_status()?;
-        let total = resp.content_length().unwrap_or(0);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_zip)?;
-        let mut downloaded: u64 = 0;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            use std::io::Write;
-            file.write_all(&chunk)?;
-            downloaded += chunk.len() as u64;
-            if total > 0 {
-                eprint!(
-                    "\r  downloaded {:.1} / {:.1} MB",
-                    downloaded as f64 / (1024.0 * 1024.0),
-                    total as f64 / (1024.0 * 1024.0)
-                );
-            }
-        }
-        eprintln!();
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    if let Err(e) = download {
-        cleanup();
         return Err(e);
     }
 
-    // Extract (same-dir temp then rename for atomicity).
-    std::fs::create_dir_all(&dir)?;
-    let extract_tmp = dir.join(".extract-tmp");
-    let _ = std::fs::remove_dir_all(&extract_tmp);
-    std::fs::create_dir_all(&extract_tmp)?;
-    let file = std::fs::File::open(&tmp_zip)?;
-    let mut zip = zip::ZipArchive::new(file)?;
-    zip.extract(&extract_tmp)?;
-    // Flatten single top-level dir if present (chrome-linux64/ → .)
-    let mut staged: Vec<PathBuf> = vec![];
-    for entry in std::fs::read_dir(&extract_tmp)?.flatten() {
-        staged.push(entry.path());
-    }
-    if staged.len() == 1 && staged[0].is_dir() {
-        for entry in std::fs::read_dir(&staged[0])?.flatten() {
-            let dst = extract_tmp.join(entry.file_name());
-            std::fs::rename(entry.path(), &dst)?;
-        }
-        let _ = std::fs::remove_dir(&staged[0]);
-    }
-    // Move staged contents into final dir (replace previous install).
-    for entry in std::fs::read_dir(&extract_tmp)?.flatten() {
-        let dst = dir.join(entry.file_name());
-        if dst.exists() {
-            let _ = std::fs::remove_dir_all(&dst);
-            let _ = std::fs::remove_file(&dst);
-        }
-        std::fs::rename(entry.path(), &dst)?;
-    }
-    std::fs::remove_dir(&extract_tmp)?;
+    extract_zip(&dir, &tmp_zip)?;
     let _ = std::fs::remove_file(&tmp_zip);
 
     let bin = find_managed_binary().ok_or_else(|| {
@@ -308,15 +240,103 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
             dir.display()
         )
     })?;
+    finalize_install(&dir, &bin, &version)?;
+    flashbrowse_core::observability::record_op("setup", &version, started, None, true, None);
+    Ok(())
+}
+
+fn tmp_zip_path(dir: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(
+        ".flashbrowse-chrome-{}-{}.zip",
+        std::process::id(),
+        nanos
+    ))
+}
+
+async fn download_zip(
+    client: &reqwest::Client,
+    url: &str,
+    tmp_zip: &PathBuf,
+) -> anyhow::Result<()> {
+    let resp = client.get(url).send().await?.error_for_status()?;
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_zip)?;
+    let mut downloaded: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        use std::io::Write;
+        file.write_all(&chunk)?;
+        downloaded += chunk.len() as u64;
+        if total > 0 {
+            eprint!(
+                "\r  downloaded {:.1} / {:.1} MB",
+                downloaded as f64 / (1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
+    eprintln!();
+    Ok(())
+}
+
+fn extract_zip(dir: &Path, tmp_zip: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let extract_tmp = dir.join(".extract-tmp");
+    let _ = std::fs::remove_dir_all(&extract_tmp);
+    std::fs::create_dir_all(&extract_tmp)?;
+    let file = std::fs::File::open(tmp_zip)?;
+    let mut zip = zip::ZipArchive::new(file)?;
+    zip.extract(&extract_tmp)?;
+    flatten_single_dir(&extract_tmp)?;
+    move_staged_into_dir(&extract_tmp, dir)?;
+    std::fs::remove_dir(&extract_tmp)?;
+    Ok(())
+}
+
+fn flatten_single_dir(extract_tmp: &Path) -> anyhow::Result<()> {
+    let staged: Vec<PathBuf> = std::fs::read_dir(extract_tmp)?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    if staged.len() == 1 && staged[0].is_dir() {
+        let inner = staged[0].clone();
+        for entry in std::fs::read_dir(&inner)?.flatten() {
+            let dst = extract_tmp.join(entry.file_name());
+            std::fs::rename(entry.path(), &dst)?;
+        }
+        let _ = std::fs::remove_dir(&inner);
+    }
+    Ok(())
+}
+
+fn move_staged_into_dir(extract_tmp: &Path, dir: &Path) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(extract_tmp)?.flatten() {
+        let dst = dir.join(entry.file_name());
+        if dst.exists() {
+            let _ = std::fs::remove_dir_all(&dst);
+            let _ = std::fs::remove_file(&dst);
+        }
+        std::fs::rename(entry.path(), &dst)?;
+    }
+    Ok(())
+}
+
+fn finalize_install(dir: &Path, bin: &Path, version: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755));
     }
-    // Record version.
-    let _ = std::fs::write(dir.join("VERSION"), &version);
-    // Verify it runs.
-    let out = std::process::Command::new(&bin).arg("--version").output();
+    let _ = std::fs::write(dir.join("VERSION"), version);
+    let out = std::process::Command::new(bin).arg("--version").output();
     match out {
         Ok(o) if o.status.success() => {
             println!(
@@ -328,6 +348,5 @@ pub async fn run(force: bool) -> anyhow::Result<()> {
         _ => println!("installed at {} (verify manually)", bin.display()),
     }
     println!("try: flashbrowse open https://example.com");
-    flashbrowse_core::observability::record_op("setup", &version, started, None, true, None);
     Ok(())
 }
