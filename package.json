@@ -9,10 +9,13 @@
     "lint": "npm run lint:js && npm run lint:md"
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.2",
-    "eslint": "^9.39.2",
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
     "eslint-plugin-import": "^2.32.0",
-    "globals": "^16.5.0",
+    "globals": "^17.15.1",
     "markdownlint-cli2": "^0.25.0"
+  },
+  "overrides": {
+    "katex": "^0.18.2"
   }
 }
