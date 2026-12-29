@@ -175,6 +175,14 @@ function logError(text) {
   writeLine(process.stderr, text);
 }
 
+function formatDecimal(value, decimals) {
+  return new Intl.NumberFormat("en-US", {
+    maximumFractionDigits: decimals,
+    minimumFractionDigits: decimals,
+    useGrouping: false,
+  }).format(value);
+}
+
 function signPrefix(value) {
   if (value >= 0) {
     return "+";
@@ -545,7 +553,7 @@ function memoryGate(timeline, durationSec) {
   const growthKb = endKb - baselineKb;
   let ratio = null;
   if (baselineKb > 0) {
-    ratio = Number((endKb / baselineKb).toFixed(RATIO_DECIMALS));
+    ratio = Number(formatDecimal(endKb / baselineKb, RATIO_DECIMALS));
   }
   const fit = linearFit(orPoints(steady, points));
   const slopePerHour = Math.round(fit.slope_kb_per_sec * SECONDS_PER_HOUR);
@@ -573,7 +581,7 @@ function memoryGate(timeline, durationSec) {
     ratio_fail: ratioFail,
     slope_kb_per_hour: slopePerHour,
     trend_fail: trendFail,
-    trend_r2: Number(fit.r2.toFixed(RATIO_DECIMALS)),
+    trend_r2: Number(formatDecimal(fit.r2, RATIO_DECIMALS)),
     warmup_sec: warmupSec,
     window_sec: windowSec,
   };
@@ -620,7 +628,8 @@ function progress() {
     return;
   }
   lastPrint = now;
-  const elapsedMin = ((now - startedAt) / MS_PER_MINUTE).toFixed(
+  const elapsedMin = formatDecimal(
+    (now - startedAt) / MS_PER_MINUTE,
     MINUTES_DECIMALS
   );
   const summary = summarize(samples);
@@ -648,7 +657,8 @@ log(
   `soak starting: ${args.minutes} min, ${args.urls.length} url(s), ` +
     `interval ${args.interval}ms, pid ${child.pid}`
 );
-log(`initialize -> ${JSON.stringify(init?.serverInfo ?? {})}`);
+const initInfo = JSON.stringify(init?.serverInfo ?? {});
+log(`initialize -> ${initInfo}`);
 
 // Action inventory for the current tree.
 function actionIds(tree) {
@@ -786,7 +796,7 @@ const durationSec = (Date.now() - startedAt) / MS_PER_SECOND;
 let driftRatio = null;
 if (firstTenth.p50_ms > 0) {
   driftRatio = Number(
-    (lastTenth.p50_ms / firstTenth.p50_ms).toFixed(RATIO_DECIMALS)
+    formatDecimal(lastTenth.p50_ms / firstTenth.p50_ms, RATIO_DECIMALS)
   );
 }
 
@@ -820,7 +830,7 @@ const report = {
   ),
   startedAt: new Date(startedAt).toISOString(),
   throughput_per_sec: Number(
-    (samples.length / durationSec).toFixed(RATIO_DECIMALS)
+    formatDecimal(samples.length / durationSec, RATIO_DECIMALS)
   ),
   timeline,
   toolCalls: samples.length,
@@ -844,10 +854,10 @@ log(
     `(${report.iterations} iterations)`
 );
 log(`tool calls        ${report.toolCalls} (${report.throughput_per_sec}/s)`);
-const errorPercent = (
-  (report.errorCount / Math.max(1, report.toolCalls)) *
-  PERCENT
-).toFixed(PERCENT_DECIMALS);
+const errorPercent = formatDecimal(
+  (report.errorCount / Math.max(1, report.toolCalls)) * PERCENT,
+  PERCENT_DECIMALS
+);
 log(`error rate        ${report.errorCount} (${errorPercent}%)`);
 log(
   `latency p50/p95   ${report.overall.p50_ms}ms / ` +

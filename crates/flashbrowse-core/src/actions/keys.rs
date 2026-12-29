@@ -21,123 +21,67 @@ pub fn resolve(key: &str) -> Option<KeySpec> {
     if k.is_empty() {
         return None;
     }
+    if let Some(spec) = named_key(k) {
+        return Some(spec);
+    }
+    single_char_key(k)
+}
+
+fn named_key(k: &str) -> Option<KeySpec> {
     let spec = match k {
-        "Enter" | "Return" => KeySpec {
-            key: "Enter".into(),
-            code: "Enter".into(),
-            vk: Some(13),
-        },
-        "Tab" => KeySpec {
-            key: "Tab".into(),
-            code: "Tab".into(),
-            vk: Some(9),
-        },
-        "Escape" | "Esc" => KeySpec {
-            key: "Escape".into(),
-            code: "Escape".into(),
-            vk: Some(27),
-        },
-        "Backspace" => KeySpec {
-            key: "Backspace".into(),
-            code: "Backspace".into(),
-            vk: Some(8),
-        },
-        "Delete" | "Del" => KeySpec {
-            key: "Delete".into(),
-            code: "Delete".into(),
-            vk: Some(46),
-        },
-        "Space" | " " => KeySpec {
-            key: " ".into(),
-            code: "Space".into(),
-            vk: Some(32),
-        },
-        "ArrowUp" | "Up" => KeySpec {
-            key: "ArrowUp".into(),
-            code: "ArrowUp".into(),
-            vk: Some(38),
-        },
-        "ArrowDown" | "Down" => KeySpec {
-            key: "ArrowDown".into(),
-            code: "ArrowDown".into(),
-            vk: Some(40),
-        },
-        "ArrowLeft" | "Left" => KeySpec {
-            key: "ArrowLeft".into(),
-            code: "ArrowLeft".into(),
-            vk: Some(37),
-        },
-        "ArrowRight" | "Right" => KeySpec {
-            key: "ArrowRight".into(),
-            code: "ArrowRight".into(),
-            vk: Some(39),
-        },
-        "PageUp" => KeySpec {
-            key: "PageUp".into(),
-            code: "PageUp".into(),
-            vk: Some(33),
-        },
-        "PageDown" => KeySpec {
-            key: "PageDown".into(),
-            code: "PageDown".into(),
-            vk: Some(34),
-        },
-        "Home" => KeySpec {
-            key: "Home".into(),
-            code: "Home".into(),
-            vk: Some(36),
-        },
-        "End" => KeySpec {
-            key: "End".into(),
-            code: "End".into(),
-            vk: Some(35),
-        },
-        "Shift" => KeySpec {
-            key: "Shift".into(),
-            code: "ShiftLeft".into(),
-            vk: Some(16),
-        },
-        "Control" | "Ctrl" => KeySpec {
-            key: "Control".into(),
-            code: "ControlLeft".into(),
-            vk: Some(17),
-        },
-        "Alt" => KeySpec {
-            key: "Alt".into(),
-            code: "AltLeft".into(),
-            vk: Some(18),
-        },
-        "Meta" | "Command" | "Cmd" => KeySpec {
-            key: "Meta".into(),
-            code: "MetaLeft".into(),
-            vk: Some(91),
-        },
-        _ => {
-            // Single printable character -> letter/digit layout codes.
-            let mut chars = k.chars();
-            let c = chars.next()?;
-            if chars.next().is_some() {
-                return None;
-            }
-            if c.is_ascii_alphabetic() {
-                let upper = c.to_ascii_uppercase();
-                KeySpec {
-                    key: c.to_string(),
-                    code: format!("Key{upper}"),
-                    vk: Some(upper as i64),
-                }
-            } else if c.is_ascii_digit() {
-                KeySpec {
-                    key: c.to_string(),
-                    code: format!("Digit{c}"),
-                    vk: Some(c as i64),
-                }
-            } else {
-                return None;
-            }
-        }
+        "Enter" | "Return" => spec("Enter", "Enter", 13),
+        "Tab" => spec("Tab", "Tab", 9),
+        "Escape" | "Esc" => spec("Escape", "Escape", 27),
+        "Backspace" => spec("Backspace", "Backspace", 8),
+        "Delete" | "Del" => spec("Delete", "Delete", 46),
+        "Space" | " " => spec(" ", "Space", 32),
+        "ArrowUp" | "Up" => spec("ArrowUp", "ArrowUp", 38),
+        "ArrowDown" | "Down" => spec("ArrowDown", "ArrowDown", 40),
+        "ArrowLeft" | "Left" => spec("ArrowLeft", "ArrowLeft", 37),
+        "ArrowRight" | "Right" => spec("ArrowRight", "ArrowRight", 39),
+        "PageUp" => spec("PageUp", "PageUp", 33),
+        "PageDown" => spec("PageDown", "PageDown", 34),
+        "Home" => spec("Home", "Home", 36),
+        "End" => spec("End", "End", 35),
+        "Shift" => spec("Shift", "ShiftLeft", 16),
+        "Control" | "Ctrl" => spec("Control", "ControlLeft", 17),
+        "Alt" => spec("Alt", "AltLeft", 18),
+        "Meta" | "Command" | "Cmd" => spec("Meta", "MetaLeft", 91),
+        _ => return None,
     };
     Some(spec)
+}
+
+fn spec(key: &str, code: &str, vk: i64) -> KeySpec {
+    KeySpec {
+        key: key.into(),
+        code: code.into(),
+        vk: Some(vk),
+    }
+}
+
+fn single_char_key(k: &str) -> Option<KeySpec> {
+    let mut chars = k.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if c.is_ascii_alphabetic() {
+        let upper = c.to_ascii_uppercase();
+        return Some(KeySpec {
+            key: c.to_string(),
+            code: format!("Key{upper}"),
+            vk: Some(upper as i64),
+        });
+    }
+    if c.is_ascii_digit() {
+        return Some(KeySpec {
+            key: c.to_string(),
+            code: format!("Digit{c}"),
+            vk: Some(c as i64),
+        });
+    }
+    None
 }
 
 #[cfg(test)]
