@@ -33,7 +33,7 @@
  *     the warm-up window (see memoryGate; a cold process is not a leak)
  */
 
-import { execSync, spawn } from "node:child_process";
+import { execFileSync, execSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -337,8 +337,21 @@ function textOf(result) {
 
 // ---------------------------------------------------------------- monitoring
 
+function execPowerShell(command) {
+  return execFileSync("powershell.exe", ["-NoProfile", "-Command", command], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
+}
+
 function rssKb(pid) {
   try {
+    if (process.platform === "win32") {
+      const out = execPowerShell(
+        `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [math]::Round($p.WorkingSet64 / 1KB) }`
+      );
+      return Number(out) || 0;
+    }
     const status = readFileSync(`/proc/${pid}/status`, "utf8");
     const match = status.match(/VmRSS:\s+(\d+)\s+kB/);
     if (!match) {
@@ -352,8 +365,15 @@ function rssKb(pid) {
 
 function chromeCount() {
   try {
+    if (process.platform === "win32") {
+      const out = execPowerShell(
+        "@(Get-CimInstance Win32_Process -Filter \"Name like 'chrome%'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*flashbrowse-*' }).Count"
+      );
+      return Number(out) || 0;
+    }
     const output = execSync("ps -eo args 2>/dev/null || true", {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
     });
     return output
       .split("\n")
@@ -367,8 +387,15 @@ function chromeCount() {
 
 function chromeRssKb() {
   try {
+    if (process.platform === "win32") {
+      const out = execPowerShell(
+        "$ps = Get-CimInstance Win32_Process -Filter \"Name like 'chrome%'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*flashbrowse-*' }; if ($ps) { [math]::Round((($ps | Measure-Object WorkingSetSize -Sum).Sum) / 1KB) } else { 0 }"
+      );
+      return Number(out) || 0;
+    }
     const output = execSync("ps -eo pid,rss,args 2>/dev/null || true", {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
     });
     let total = 0;
     for (const line of output.split("\n")) {
