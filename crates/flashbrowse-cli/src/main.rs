@@ -156,59 +156,8 @@ async fn main() -> anyhow::Result<()> {
         .parse::<flashbrowse_core::observability::LogFormat>()
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    // Stderr-only logging; stdout stays pure (critical for `mcp`).
-    // With `--log-format json` every tracing line is a JSON object too, so a
-    // log shipper sees one consistent format.
-    let level = if cli.verbose {
-        tracing::Level::DEBUG
-    } else {
-        tracing::Level::WARN
-    };
-    match log_format {
-        flashbrowse_core::observability::LogFormat::Json => {
-            tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
-                .with_max_level(level)
-                .json()
-                .flatten_event(true)
-                .try_init()
-                .ok();
-        }
-        flashbrowse_core::observability::LogFormat::Text => {
-            tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
-                .with_max_level(level)
-                .try_init()
-                .ok();
-        }
-    }
-
-    // Graceful shutdown: SIGINT/SIGTERM must not orphan a browser. (On Linux
-    // the child also gets PR_SET_PDEATHSIG, so even SIGKILL is covered.)
-    //
-    // `tokio::signal::unix` only exists on unix; Windows has no SIGTERM, so
-    // console Ctrl+C (`ctrl_c`) is the only shutdown signal it can receive.
-    let shutdown = async {
-        #[cfg(unix)]
-        {
-            let mut term =
-                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        let _ = tokio::signal::ctrl_c().await;
-                        return;
-                    }
-                };
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    };
+    init_logging(cli.verbose, log_format);
+    let shutdown = shutdown_signal();
 
     let op_name = command_op_name(&cli.command);
 
@@ -295,6 +244,53 @@ async fn main() -> anyhow::Result<()> {
     outcome
 }
 
+fn init_logging(verbose: bool, log_format: flashbrowse_core::observability::LogFormat) {
+    let level = if verbose {
+        tracing::Level::DEBUG
+    } else {
+        tracing::Level::WARN
+    };
+    match log_format {
+        flashbrowse_core::observability::LogFormat::Json => {
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_max_level(level)
+                .json()
+                .flatten_event(true)
+                .try_init()
+                .ok();
+        }
+        flashbrowse_core::observability::LogFormat::Text => {
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_max_level(level)
+                .try_init()
+                .ok();
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
 /// Stable operation name for logs and metrics.
 fn command_op_name(cmd: &Commands) -> String {
     match cmd {
