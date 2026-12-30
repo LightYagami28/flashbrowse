@@ -49,46 +49,48 @@ pub fn render(title: &str, url: &str, nodes: &[SemanticNode]) -> String {
     out.push_str(&format!("Title: {}\n", title.trim()));
     out.push_str(&format!("URL: {}\n", url.trim()));
     out.push_str("---\n");
-
     for n in nodes {
-        let name = truncate(n.name.trim());
-        // Capitalize role for readability per spec: `[1] Link:`, `Heading 1:`.
-        let role_title = match n.role.as_str() {
-            "heading" => "Heading".to_string(),
-            "text" => "Text".to_string(),
-            other => {
-                let mut c = other.chars();
-                match c.next() {
-                    None => String::new(),
-                    Some(first) => first.to_ascii_uppercase().to_string() + c.as_str(),
-                }
-            }
-        };
-        match n.action_id {
-            Some(id) => {
-                out.push_str(&format!("[{}] {}: \"{}\"", id, role_title, name));
-                out.push_str(&render_extras(&n.extras));
-                out.push('\n');
-            }
-            None if n.role == "heading" => {
-                let lvl = n.level.unwrap_or(1);
-                if name.is_empty() {
-                    continue;
-                }
-                out.push_str(&format!("{} {}: {}\n", role_title, lvl, name));
-            }
-            None => {
-                if name.is_empty() {
-                    // Structural label only (landmark container).
-                    out.push_str(&format!("{role_title}\n"));
-                    continue;
-                }
-                // Plain content (link text without ID, list items, paragraphs).
-                out.push_str(&format!("{}: {}\n", role_title, name));
+        render_node(&mut out, n);
+    }
+    out
+}
+
+fn role_title(role: &str) -> String {
+    match role {
+        "heading" => "Heading".to_string(),
+        "text" => "Text".to_string(),
+        other => {
+            let mut c = other.chars();
+            match c.next() {
+                None => String::new(),
+                Some(first) => first.to_ascii_uppercase().to_string() + c.as_str(),
             }
         }
     }
-    out
+}
+
+fn render_node(out: &mut String, n: &SemanticNode) {
+    let name = truncate(n.name.trim());
+    let role_title = role_title(&n.role);
+    if let Some(id) = n.action_id {
+        out.push_str(&format!("[{}] {}: \"{}\"", id, role_title, name));
+        out.push_str(&render_extras(&n.extras));
+        out.push('\n');
+        return;
+    }
+    if n.role == "heading" {
+        if name.is_empty() {
+            return;
+        }
+        let lvl = n.level.unwrap_or(1);
+        out.push_str(&format!("{} {}: {}\n", role_title, lvl, name));
+        return;
+    }
+    if name.is_empty() {
+        out.push_str(&format!("{role_title}\n"));
+        return;
+    }
+    out.push_str(&format!("{}: {}\n", role_title, name));
 }
 
 #[cfg(test)]

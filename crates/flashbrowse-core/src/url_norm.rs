@@ -250,23 +250,21 @@ fn bracket_ipv6_authority(authority: &str) -> String {
 /// Loopback, unspecified, RFC1918, link-local and mDNS names are plain HTTP.
 fn is_local_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    if h == "localhost" || h.ends_with(".localhost") {
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
         return true;
     }
     if h == "::1" || h == "::" || h == "0.0.0.0" {
         return true;
     }
-    if h.ends_with(".local") {
-        return true;
-    }
-    if let Some((a, b, _, _)) = parse_ipv4(&h) {
-        return a == 127
-            || a == 10
-            || (a == 192 && b == 168)
-            || (a == 172 && (16..=31).contains(&b))
-            || (a == 169 && b == 254);
-    }
-    false
+    parse_ipv4(&h).is_some_and(is_local_ipv4)
+}
+
+fn is_local_ipv4((a, b, _, _): (u8, u8, u8, u8)) -> bool {
+    a == 127
+        || a == 10
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 169 && b == 254)
 }
 
 fn parse_ipv4(s: &str) -> Option<(u8, u8, u8, u8)> {
