@@ -22,8 +22,18 @@ struct Check {
 /// Run all diagnostics and print them. Returns `true` when nothing failed.
 pub async fn run(json_output: bool) -> bool {
     let mut checks: Vec<Check> = Vec::new();
+    check_chromium(&mut checks);
+    check_firefox(&mut checks);
+    check_managed(&mut checks);
+    check_cache(&mut checks);
+    check_disk(&mut checks);
+    check_memory(&mut checks);
+    check_sessions(&mut checks);
+    check_orphans(&mut checks);
+    report(&checks, json_output)
+}
 
-    // --- browser ---------------------------------------------------------
+fn check_chromium(checks: &mut Vec<Check>) {
     let chrome = flashbrowse_cdp::find_chrome(None);
     match &chrome {
         Ok(path) => {
@@ -48,24 +58,19 @@ pub async fn run(json_output: bool) -> bool {
             detail: format!("not found: {e}. Run 'flashbrowse setup'."),
         }),
     }
+}
 
-    // --- Firefox (future BiDi; informational) ---------------------------
-    //
-    // The version probe spawns the binary, so it is skipped unless a
-    // Firefox is actually installed - `doctor` must stay fast and must not
-    // launch a browser the user did not ask for.
+fn check_firefox(checks: &mut Vec<Check>) {
     match flashbrowse_bidi::find_firefox(None) {
-        Ok(path) => {
-            checks.push(Check {
-                name: "firefox",
-                ok: true,
-                level: "warn",
-                detail: format!(
-                    "{} - experimental engine; chrome required for open/act today",
-                    path.display()
-                ),
-            });
-        }
+        Ok(path) => checks.push(Check {
+            name: "firefox",
+            ok: true,
+            level: "warn",
+            detail: format!(
+                "{} - experimental engine; chrome required for open/act today",
+                path.display()
+            ),
+        }),
         Err(e) => checks.push(Check {
             name: "firefox",
             ok: true,
@@ -73,26 +78,29 @@ pub async fn run(json_output: bool) -> bool {
             detail: format!("not found ({e}) - optional until BiDi milestone"),
         }),
     }
+}
 
-    // --- managed install -------------------------------------------------
+fn check_managed(checks: &mut Vec<Check>) {
     let managed = super::setup::managed_chrome_dir();
     let managed_ok = managed.join("chrome-headless-shell").is_file()
         || managed.join("chrome-headless-shell.exe").is_file();
+    let detail = if managed_ok {
+        format!("installed at {}", managed.display())
+    } else {
+        format!(
+            "not installed ({}); system Chrome will be used",
+            managed.display()
+        )
+    };
     checks.push(Check {
         name: "managed-chrome",
         ok: true,
         level: if managed_ok { "ok" } else { "warn" },
-        detail: if managed_ok {
-            format!("installed at {}", managed.display())
-        } else {
-            format!(
-                "not installed ({}); system Chrome will be used",
-                managed.display()
-            )
-        },
+        detail,
     });
+}
 
-    // --- cache dirs ------------------------------------------------------
+fn check_cache(checks: &mut Vec<Check>) {
     let cache = flashbrowse_cache_dir();
     let writable = std::fs::create_dir_all(&cache).is_ok()
         && std::fs::write(cache.join(".write-test"), b"").is_ok();
@@ -103,21 +111,23 @@ pub async fn run(json_output: bool) -> bool {
         level: if writable { "ok" } else { "fail" },
         detail: format!("{} (writable={writable})", cache.display()),
     });
+}
 
-    // --- disk space ------------------------------------------------------
-    let cache_free = fs_free_mb(&cache);
-    checks.push(match cache_free {
-        Some(free) if free < 200 => Check {
+fn check_disk(checks: &mut Vec<Check>) {
+    let cache = flashbrowse_cache_dir();
+    let free = fs_free_mb(&cache);
+    checks.push(match free {
+        Some(v) if v < 200 => Check {
             name: "disk-space",
             ok: false,
             level: "fail",
-            detail: format!("only {free} MB free in {}", cache.display()),
+            detail: format!("only {v} MB free in {}", cache.display()),
         },
-        Some(free) => Check {
+        Some(v) => Check {
             name: "disk-space",
             ok: true,
             level: "ok",
-            detail: format!("{free} MB free in {}", cache.display()),
+            detail: format!("{v} MB free in {}", cache.display()),
         },
         None => Check {
             name: "disk-space",
@@ -126,8 +136,9 @@ pub async fn run(json_output: bool) -> bool {
             detail: "unknown".to_string(),
         },
     });
+}
 
-    // --- memory ----------------------------------------------------------
+fn check_memory(checks: &mut Vec<Check>) {
     let mem = mem_available_mb();
     checks.push(match mem {
         Some(m) if m < 512 => Check {
@@ -149,8 +160,9 @@ pub async fn run(json_output: bool) -> bool {
             detail: "unknown".to_string(),
         },
     });
+}
 
-    // --- sessions --------------------------------------------------------
+fn check_sessions(checks: &mut Vec<Check>) {
     let sessions = std::fs::read_dir(sessions_dir())
         .map(|rd| {
             rd.flatten()
@@ -164,8 +176,9 @@ pub async fn run(json_output: bool) -> bool {
         level: if sessions > 0 { "warn" } else { "ok" },
         detail: format!("{sessions} stored (flashbrowse close --session-id <id> to stop)"),
     });
+}
 
-    // --- orphaned browsers ----------------------------------------------
+fn check_orphans(checks: &mut Vec<Check>) {
     let orphans = count_orphan_browsers();
     checks.push(Check {
         name: "orphan-browsers",
@@ -173,8 +186,9 @@ pub async fn run(json_output: bool) -> bool {
         level: if orphans == 0 { "ok" } else { "warn" },
         detail: format!("{orphans} flashbrowse-managed browser(s) still running"),
     });
+}
 
-    // --- report ----------------------------------------------------------
+fn report(checks: &[Check], json_output: bool) -> bool {
     let failed = checks.iter().any(|c| c.level == "fail");
     if json_output {
         let items: Vec<_> = checks
@@ -187,7 +201,7 @@ pub async fn run(json_output: bool) -> bool {
         );
     } else {
         println!("flashbrowse doctor  (v{})", env!("CARGO_PKG_VERSION"));
-        for c in &checks {
+        for c in checks {
             let mark = match c.level {
                 "ok" => "PASS",
                 "warn" => "WARN",
@@ -198,7 +212,7 @@ pub async fn run(json_output: bool) -> bool {
         println!(
             "\n{}",
             if failed {
-                "one or more checks failed - fix them before running agents"
+                "some checks FAILED"
             } else {
                 "all checks passed"
             }
@@ -207,11 +221,6 @@ pub async fn run(json_output: bool) -> bool {
     !failed
 }
 
-/// Free space in MB on the filesystem holding `path`.
-///
-/// Uses `df -m` (1 MiB blocks), which is portable across GNU coreutils and
-/// BSD/macOS, and locates the "Available"/"Avail" column from the header
-/// instead of assuming a fixed index.
 fn fs_free_mb(path: &PathBuf) -> Option<u64> {
     #[cfg(unix)]
     {
