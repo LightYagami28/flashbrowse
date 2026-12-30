@@ -342,22 +342,10 @@ async fn call_act(
             session.select(action_id, &value).await
         }
         "scroll" => {
-            let direction = if value.is_empty() {
-                ScrollDirection::Down
-            } else {
-                match ScrollDirection::parse(&value) {
-                    Some(d) => d,
-                    None => {
-                        return Ok(ToolResult::error(format!(
-                            "invalid scroll direction '{value}' (expected up|down|left|right)"
-                        )))
-                    }
-                }
+            let (direction, amount) = match parse_scroll(arguments, &value) {
+                Ok(v) => v,
+                Err(msg) => return Ok(ToolResult::error(msg)),
             };
-            let amount = arguments
-                .get("amount")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(300.0);
             session.scroll(direction, amount).await
         }
         other => {
@@ -370,6 +358,21 @@ async fn call_act(
         Ok(tree) => Ok(ToolResult::text(tree)),
         Err(e) => Ok(ToolResult::error(e.to_string())),
     }
+}
+
+fn parse_scroll(arguments: &Value, value: &str) -> Result<(ScrollDirection, f64), String> {
+    let direction = if value.is_empty() {
+        ScrollDirection::Down
+    } else {
+        ScrollDirection::parse(value).ok_or_else(|| {
+            format!("invalid scroll direction '{value}' (expected up|down|left|right)")
+        })?
+    };
+    let amount = arguments
+        .get("amount")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(300.0);
+    Ok((direction, amount))
 }
 
 async fn call_markdown(handle: &SessionHandle) -> Result<ToolResult, McpError> {
