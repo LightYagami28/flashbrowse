@@ -114,46 +114,41 @@ function parseArgs(argv) {
 
 function parseFlag(args, argv, index) {
   const flag = argv[index];
-  switch (flag) {
-    case "--minutes": {
-      args.minutes = Number(argv[index + 1]);
-      return index + FLAG_VALUE_STEP;
-    }
-    case "--url": {
-      args.urls.push(argv[index + 1]);
-      return index + FLAG_VALUE_STEP;
-    }
-    case "--interval": {
-      args.interval = Number(argv[index + 1]);
-      return index + FLAG_VALUE_STEP;
-    }
-    case "--screenshot": {
-      args.screenshotEvery = Number(argv[index + 1]);
-      return index + FLAG_VALUE_STEP;
-    }
-    case "--out": {
-      args.out = argv[index + 1];
-      return index + FLAG_VALUE_STEP;
-    }
-    case "--bin": {
-      args.bin = argv[index + 1];
-      return index + FLAG_VALUE_STEP;
-    }
-    case "--check-report": {
-      args.checkReport = argv[index + 1];
-      return index + FLAG_VALUE_STEP;
-    }
-    case "--help": {
-      printHelp();
-      process.exit(EXIT_OK);
-      return index;
-    }
-    default: {
-      logError(`unknown flag: ${flag}`);
-      process.exit(EXIT_USAGE);
-      return index;
-    }
+  const valueHandlers = {
+    "--bin": (value) => {
+      args.bin = value;
+    },
+    "--check-report": (value) => {
+      args.checkReport = value;
+    },
+    "--interval": (value) => {
+      args.interval = Number(value);
+    },
+    "--minutes": (value) => {
+      args.minutes = Number(value);
+    },
+    "--out": (value) => {
+      args.out = value;
+    },
+    "--screenshot": (value) => {
+      args.screenshotEvery = Number(value);
+    },
+    "--url": (value) => {
+      args.urls.push(value);
+    },
+  };
+  const handler = valueHandlers[flag];
+  if (handler) {
+    handler(argv[index + 1]);
+    return index + FLAG_VALUE_STEP;
   }
+  if (flag === "--help") {
+    printHelp();
+    process.exit(EXIT_OK);
+  }
+  logError(`unknown flag: ${flag}`);
+  process.exit(EXIT_USAGE);
+  return index;
 }
 
 function printHelp() {
@@ -267,30 +262,36 @@ class McpClient {
     });
   }
 
+  #handleLine(line) {
+    if (!line) {
+      return;
+    }
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (message.id === undefined || !this.pending.has(message.id)) {
+      return;
+    }
+    const request = this.pending.get(message.id);
+    this.pending.delete(message.id);
+    if (message.error) {
+      request.reject(new Error(message.error.message || "mcp error"));
+      return;
+    }
+    request.resolve(message.result);
+  }
+
   #onData(chunk) {
     this.buffer += chunk;
-    let newline;
-    while ((newline = this.buffer.indexOf("\n")) >= 0) {
+    let newline = this.buffer.indexOf("\n");
+    while (newline >= 0) {
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
-      if (!line) {
-        continue;
-      }
-      let message;
-      try {
-        message = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (message.id !== undefined && this.pending.has(message.id)) {
-        const request = this.pending.get(message.id);
-        this.pending.delete(message.id);
-        if (message.error) {
-          request.reject(new Error(message.error.message || "mcp error"));
-        } else {
-          request.resolve(message.result);
-        }
-      }
+      this.#handleLine(line);
+      newline = this.buffer.indexOf("\n");
     }
   }
 
@@ -385,26 +386,34 @@ function chromeCount() {
   }
 }
 
+function chromeRssKbWindows() {
+  const out = execPowerShell(
+    "$ps = Get-CimInstance Win32_Process -Filter \"Name like 'chrome%'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*flashbrowse-*' }; if ($ps) { [math]::Round((($ps | Measure-Object WorkingSetSize -Sum).Sum) / 1KB) } else { 0 }"
+  );
+  return Number(out) || 0;
+}
+
+function chromeRssKbUnix() {
+  const output = execSync("ps -eo pid,rss,args 2>/dev/null || true", {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  let total = 0;
+  for (const line of output.split("\n")) {
+    if (line.includes("chrome") && line.includes("flashbrowse-")) {
+      const parts = line.trim().split(/\s+/);
+      total += Number(parts[1]) || 0;
+    }
+  }
+  return total;
+}
+
 function chromeRssKb() {
   try {
     if (process.platform === "win32") {
-      const out = execPowerShell(
-        "$ps = Get-CimInstance Win32_Process -Filter \"Name like 'chrome%'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*flashbrowse-*' }; if ($ps) { [math]::Round((($ps | Measure-Object WorkingSetSize -Sum).Sum) / 1KB) } else { 0 }"
-      );
-      return Number(out) || 0;
+      return chromeRssKbWindows();
     }
-    const output = execSync("ps -eo pid,rss,args 2>/dev/null || true", {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    let total = 0;
-    for (const line of output.split("\n")) {
-      if (line.includes("chrome") && line.includes("flashbrowse-")) {
-        const parts = line.trim().split(/\s+/);
-        total += Number(parts[1]) || 0;
-      }
-    }
-    return total;
+    return chromeRssKbUnix();
   } catch {
     return 0;
   }
