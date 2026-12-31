@@ -428,26 +428,7 @@ impl BrowserSession {
         let _ = nav;
 
         self.url = url.to_string();
-        let client_c = self.client.clone();
-        let sid = self.session_id.clone();
-        let (title_r, url_r) = tokio::join!(
-            runtime::evaluate(&client_c, &sid, "document.title"),
-            runtime::evaluate(&client_c, &sid, "location.href")
-        );
-        if let Ok(r) = title_r {
-            if let Some(Value::String(s)) = r.result.value {
-                if !s.is_empty() {
-                    self.title = s;
-                }
-            }
-        }
-        if let Ok(r) = url_r {
-            if let Some(Value::String(s)) = r.result.value {
-                if !s.is_empty() {
-                    self.url = s;
-                }
-            }
-        }
+        self.refresh_title_url().await;
         // Chrome error pages (network lost, DNS failure, ...) look like a
         // tiny page. Report them instead of returning a truncated tree.
         if self.url.starts_with("chrome-error://") {
@@ -1071,19 +1052,21 @@ impl BrowserSession {
 
     /// `Title`/`URL` header fields via in-page evaluation (best-effort).
     async fn refresh_title_url(&mut self) {
-        if let Ok(r) = runtime::evaluate(&self.client, &self.session_id, "document.title").await {
-            if let Some(Value::String(s)) = r.result.value {
-                if !s.is_empty() {
-                    self.title = s;
-                }
-            }
+        if let Some(title) = self.eval_non_empty_string("document.title").await {
+            self.title = title;
         }
-        if let Ok(r) = runtime::evaluate(&self.client, &self.session_id, "location.href").await {
-            if let Some(Value::String(s)) = r.result.value {
-                if !s.is_empty() {
-                    self.url = s;
-                }
-            }
+        if let Some(url) = self.eval_non_empty_string("location.href").await {
+            self.url = url;
+        }
+    }
+
+    async fn eval_non_empty_string(&self, expression: &str) -> Option<String> {
+        let result = runtime::evaluate(&self.client, &self.session_id, expression)
+            .await
+            .ok()?;
+        match result.result.value {
+            Some(Value::String(s)) if !s.is_empty() => Some(s),
+            _ => None,
         }
     }
 
@@ -1095,50 +1078,60 @@ impl BrowserSession {
         let mut stable_count = 0u8;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Err(e) =
-                dom::scroll_into_view_if_needed(&self.client, &self.session_id, backend).await
-            {
-                tracing::warn!(backend, "scrollIntoViewIfNeeded failed (proceeding): {e}");
-            }
-            let resp = match dom::get_box_model(&self.client, &self.session_id, backend).await {
-                Ok(r) => r,
-                Err(e) => {
-                    // Transient: node not in the layout tree yet.
-                    tracing::warn!(backend, "getBoxModel failed (retrying): {e}");
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(e.into());
-                    }
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    continue;
-                }
+            self.scroll_into_view_best_effort(backend).await;
+            let Some((center, visible)) = self.box_center_if_available(backend, deadline).await?
+            else {
+                continue;
             };
-            let center = box_center(&resp.model).ok_or(CoreError::NoBoxModel(0))?;
-            let (x, y) = center;
-            let visible = x > 0.0
-                && y > 0.0
-                && x < 1280.0
-                && y < 800.0
-                && resp.model.width > 0.0
-                && resp.model.height > 0.0;
-            if visible {
-                if prev == Some(center) {
-                    stable_count += 1;
-                    if stable_count >= 1 {
-                        return Ok(center);
-                    }
-                } else {
-                    stable_count = 0;
+            if visible && prev == Some(center) {
+                stable_count += 1;
+                if stable_count >= 1 {
+                    return Ok(center);
                 }
             } else {
                 stable_count = 0;
             }
             prev = Some(center);
             if tokio::time::Instant::now() >= deadline {
-                // Fall back to last observed center (best-effort, never hang).
                 return Ok(center);
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
+    }
+
+    async fn scroll_into_view_best_effort(&self, backend: i64) {
+        if let Err(e) =
+            dom::scroll_into_view_if_needed(&self.client, &self.session_id, backend).await
+        {
+            tracing::warn!(backend, "scrollIntoViewIfNeeded failed (proceeding): {e}");
+        }
+    }
+
+    async fn box_center_if_available(
+        &self,
+        backend: i64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<((f64, f64), bool)>, CoreError> {
+        let resp = match dom::get_box_model(&self.client, &self.session_id, backend).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(backend, "getBoxModel failed (retrying): {e}");
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e.into());
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                return Ok(None);
+            }
+        };
+        let center = box_center(&resp.model).ok_or(CoreError::NoBoxModel(0))?;
+        let (x, y) = center;
+        let visible = x > 0.0
+            && y > 0.0
+            && x < 1280.0
+            && y < 800.0
+            && resp.model.width > 0.0
+            && resp.model.height > 0.0;
+        Ok(Some((center, visible)))
     }
 
     /// Drive a single mouse click at the backend node's box center.

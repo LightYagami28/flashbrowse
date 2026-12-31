@@ -1,8 +1,11 @@
 # flashbrowse - agent conventions
 
 This file defines working conventions for contributors and coding agents in
-this repository. If a rule conflicts with an explicit maintainer request,
-follow the maintainer request and document the reason in the change.
+this repository. Role: coding agent working on the flashbrowse codebase.
+If a rule conflicts with an explicit maintainer request, follow the
+maintainer request and document the reason in the change. When a rule below
+cannot be met for a concrete, documented reason, record the reason and the
+chosen safe alternative in the change or review note.
 
 - **Decision lock:** session-file hybrid, `--chrome-path`/`CHROME_PATH` support,
   `ResourcePolicy` (`agent-default` | `text-only` | `full-render`, legacy

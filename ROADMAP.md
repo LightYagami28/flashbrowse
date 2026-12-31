@@ -22,16 +22,17 @@ fork standalone di flashbrowse.
   `browser_open`, con normalizzazione e messaggi d'errore che spiegano come
   correggere l'input.
 - Documentazione e repo: `docs/ARCHITECTURE.md`, template issue e PR, README
-  con badge CI e Release reali, `SECURITY.md` con il contatto del manutentore.
+  con badge CI e Release reali, `SECURITY.md` con il contatto del
+  manutentore.
 - CI con build, test, soak e audit; workflow di release definito.
 
 ## In corso
 
 - Nessuna PR aperta.
-- 23 branch di lavoro aperti sul fork oltre a `main` (24 ref in totale), molti
-  `fix/...` senza PR.
-- `flashbrowse-bidi`: scoperta di Firefox e controllo informativo in `doctor`;
-  le sessioni BiDi non sono ancora collegate.
+- 23 branch di lavoro aperti sul fork oltre a `main` (24 ref in totale),
+  molti `fix/...` senza PR.
+- `flashbrowse-bidi`: scoperta di Firefox e controllo informativo in
+  `doctor`; le sessioni BiDi non sono ancora collegate.
 
 ## Prossimi passi
 
@@ -39,8 +40,8 @@ fork standalone di flashbrowse.
    ciascuno e archiviare gli altri.
 2. Prima release GitHub del fork: oggi l'installer scarica i binari della
    release upstream.
-3. Verificare le segnalazioni raccolte e chiuderle con un test o una risposta
-   motivata.
+3. Verificare le segnalazioni raccolte e chiuderle con un test o una
+   risposta motivata.
 4. Completare il motore Firefox BiDi.
 5. Controllare le major arretrate del workspace con `cargo outdated` e
    aggiornare dove serve.
