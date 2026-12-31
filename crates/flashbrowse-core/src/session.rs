@@ -420,69 +420,48 @@ impl BrowserSession {
     /// title/url are fetched in the same round-trip batch.
     pub async fn open(&mut self, url: &str) -> Result<String, CoreError> {
         let t_open = std::time::Instant::now();
-        let nav = page::navigate(&self.client, &self.session_id, url).await?;
-        // NOTE: we deliberately do NOT wait for the `load` event - it waits
-        // for every subresource (8+ s on heavy pages) while the AX tree is
-        // usually final much earlier. Readiness is decided by the settle loop
-        // below (document parsed + AX tree complete vs DOM + tree quiet).
-        let _ = nav;
-
+        let _nav = page::navigate(&self.client, &self.session_id, url).await?;
         self.url = url.to_string();
         self.refresh_title_url().await;
-        // Chrome error pages (network lost, DNS failure, ...) look like a
-        // tiny page. Report them instead of returning a truncated tree.
         if self.url.starts_with("chrome-error://") {
             self.invalidate_tree();
             return Err(CoreError::NavigationFailed(self.url.clone()));
         }
-        // The AX tree is fetched inside the settle loop (the tree right
-        // after `navigate` belongs to the previous page - fetching it twice
-        // wasted ~200 KB of JSON per open).
+        let (nodes, map) = self.settle_open_tree().await?;
+        if nodes.is_empty() {
+            self.invalidate_tree();
+            return Err(CoreError::NavigationFailed(format!(
+                "page produced no accessibility content: {}",
+                self.url
+            )));
+        }
+        self.refresh_title_url().await;
+        let rendered = render(&self.title, &self.url, &nodes);
+        self.action_map = map;
+        self.last_tree = rendered.clone();
+        tracing::debug!(
+            ms = t_open.elapsed().as_millis(),
+            nodes = nodes.len(),
+            "open complete"
+        );
+        Ok(rendered)
+    }
+
+    async fn settle_open_tree(
+        &mut self,
+    ) -> Result<(Vec<crate::tree::SemanticNode>, ActionMap), CoreError> {
         let mut raw_ax_nodes = 0usize;
         let mut nodes: Vec<crate::tree::SemanticNode> = Vec::new();
         let mut map = ActionMap::new();
         let mut fingerprint = 0u64;
-
-        // Settle loop.
-        //
-        // Two-level strategy (fast AND complete):
-        //  1. Cheap poll every 100 ms - one `Runtime.evaluate` returning
-        //     `readyState|domCount|textLength`. If the DOM is still moving,
-        //     the AX tree cannot be final.
-        //  2. Once the cheap metrics have been quiet for `QUIET_MS`, fetch
-        //     the AX tree once more and compare the content fingerprint.
-        //     Only an identical fingerprint ends the wait.
-        //
-        // Why not just poll the AX tree? Each `getFullAXTree` moves ~200 KB
-        // of JSON; three polls cost more than the whole cheap-poll budget.
-        //
-        // Why the fingerprint and not the node count? Chromium upgrades table
-        // semantics after layout (LayoutTableCell -> Link) without changing
-        // the node count.
-        // Adaptive quiet window: a page that never changed (server-rendered)
-        // only needs a short window; a page that is still moving gets a long
-        // one. The AX fingerprint check is the final gate in both cases.
-        //
-        // The small-tree window must cover common hydration delays: a page
-        // that fills in content from a `setTimeout(..., 1000)` fires *after*
-        // `readyState == "complete"`, and exiting too early truncates that
-        // content. 1200 ms of stillness is the compromise between catching
-        // late hydration and not doubling the cost of every tiny page.
         const QUIET_MS_STATIC: u64 = 250;
         const QUIET_MS_DYNAMIC: u64 = 600;
         const QUIET_MS_SMALL_TREE: u64 = 1200;
-        // The deadline covers the whole settle (page load + hydration + AX
-        // population). A slow network can need several seconds just to
-        // deliver the HTML, so the budget must not be shorter than the CDP
-        // call timeout we already allow elsewhere (15s).
         let deadline = tokio::time::Instant::now() + Duration::from_millis(15000);
         let mut last_change = tokio::time::Instant::now();
         let mut prev_dom = (0u64, 0u64);
         let mut saw_change = false;
         loop {
-            // Deadline check FIRST: every `continue` path below must be
-            // able to exit the loop (a page that keeps changing would
-            // otherwise spin forever).
             if tokio::time::Instant::now() >= deadline {
                 tracing::debug!(
                     raw_ax_nodes,
@@ -492,82 +471,33 @@ impl BrowserSession {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-
-            // (1) cheap change detection: is the document still moving?
-            let mut ready_state = String::from("loading");
-            let mut dom_count = 0u64;
-            let mut text_len = 0u64;
-            if let Ok(cheap) = runtime::evaluate(
-                &self.client,
-                &self.session_id,
-                "document.readyState + '|' + document.getElementsByTagName('*').length + '|' + (document.body ? document.body.innerText.length : 0)",
-            )
-            .await
-            {
-                if let Some(Value::String(s)) = cheap.result.value.as_ref() {
-                    let mut it = s.split('|');
-                    ready_state = it.next().unwrap_or("loading").to_string();
-                    dom_count = it.next().unwrap_or("0").parse().unwrap_or(0);
-                    text_len = it.next().unwrap_or("0").parse().unwrap_or(0);
-                }
-            }
-            // "loading" = the document is still streaming; "interactive" = the
-            // DOM is parsed but subresources (JS bundles!) are still coming;
-            // "complete" = the browser considers the page fully loaded.
-            let page_complete = ready_state.eq_ignore_ascii_case("complete");
+            let (ready_state, dom_count, text_len) = self.read_dom_metrics().await;
             let parsed = !ready_state.eq_ignore_ascii_case("loading");
             if !parsed {
-                // Still parsing - the tree cannot be final.
                 last_change = tokio::time::Instant::now();
                 continue;
             }
             let cheap_now = (dom_count, text_len);
             if prev_dom == (0, 0) {
-                prev_dom = cheap_now; // baseline, not a change
+                prev_dom = cheap_now;
             } else if cheap_now != prev_dom {
                 prev_dom = cheap_now;
                 last_change = tokio::time::Instant::now();
                 saw_change = true;
                 continue;
             }
-
-            // Quiet window:
-            //   - the DOM was moving          -> wait longer (600 ms)
-            //   - the tree is still small      -> wait longer (800 ms): a
-            //     small tree is either a tiny page or a page that has not
-            //     hydrated yet (nhrdev.com truncated to 140 tokens with a
-            //     250 ms window);
-            //   - a big, static tree           -> settle fast (250 ms).
-            let quiet_ms = if saw_change {
-                QUIET_MS_DYNAMIC
-            } else if raw_ax_nodes < 100 {
-                QUIET_MS_SMALL_TREE
-            } else {
-                QUIET_MS_STATIC
-            };
+            let quiet_ms = choose_quiet_ms(
+                saw_change,
+                raw_ax_nodes,
+                QUIET_MS_DYNAMIC,
+                QUIET_MS_SMALL_TREE,
+                QUIET_MS_STATIC,
+            );
             let quiet_enough = last_change.elapsed() >= Duration::from_millis(quiet_ms);
-
-            // (2) the AX tree must not be obviously empty while the DOM
-            // already has content.
-            //
-            // Chromium populates the accessibility tree asynchronously
-            // (~400 ms after the DOM is final, measured on Hacker News), so a
-            // DOM-stability window alone truncates the page (140 tokens
-            // instead of 1770). A pre-hydration tree is tiny (2-21 nodes)
-            // while the DOM already holds hundreds of elements.
-            // A tree with a handful of nodes cannot be a real page (unless
-            // the page itself is tiny) - treat it as "not populated yet".
-            // `raw_ax_nodes == 0` means "not fetched yet" -> fetch now.
             let tree_unready = raw_ax_nodes == 0 || (raw_ax_nodes < 20 && dom_count >= 20);
-
-            // Fetch the AX tree when the DOM settled OR when the tree looks
-            // unready (it must be refreshed while we wait for it - the
-            // previous tree may be stale).
             if !quiet_enough && !tree_unready {
                 continue;
             }
-
-            // (3) verify the AX tree itself
             let fresh = self.driver.get_full_ax_tree().await?;
             let raw_ax_nodes_before = raw_ax_nodes;
             raw_ax_nodes = fresh.len();
@@ -578,7 +508,6 @@ impl BrowserSession {
             nodes = n2;
             map = m2;
             fingerprint = fp2;
-
             let net_idle = self.net.idle(250);
             tracing::debug!(
                 dom_count,
@@ -590,58 +519,47 @@ impl BrowserSession {
                 net_idle,
                 "settle poll"
             );
-
-            // Accept when the tree is stable and the page is done.
-            //
-            // `readyState == "complete"` is the browser's own verdict that
-            // everything (including JS bundles) has loaded - the
-            // authoritative, network-speed-independent signal. The network
-            // idle check is only a fallback for pages that keep a socket
-            // open forever (never "complete").
-            //
-            // The tree must contain *something* (`nodes.len() >= 1`), not
-            // three nodes: a minimal page ("<h1>Hi</h1>") legitimately
-            // compresses to one or two nodes, and requiring three made
-            // every such page wait out the whole settle deadline.
+            let page_complete = ready_state.eq_ignore_ascii_case("complete");
             let first_fetch = raw_ax_nodes_before == 0;
-            if same
-                && ratio_ok
-                && !tree_unready
-                && !nodes.is_empty()
-                && quiet_enough
-                && (page_complete || net_idle)
-                && (!first_fetch || !saw_change)
-            {
+            if should_accept_settled_tree(SettleDecision {
+                same,
+                ratio_ok,
+                tree_unready,
+                nodes: &nodes,
+                quiet_enough,
+                page_complete,
+                net_idle,
+                first_fetch,
+                saw_change,
+            }) {
                 break;
             }
             if !same {
-                // The tree still moves - restart the quiet window.
                 last_change = tokio::time::Instant::now();
             }
         }
-        if nodes.is_empty() {
-            // The page never rendered (network hiccup, bot wall, JS-only
-            // shell). Report it instead of returning an empty tree.
-            self.invalidate_tree();
-            return Err(CoreError::NavigationFailed(format!(
-                "page produced no accessibility content: {}",
-                self.url
-            )));
+        Ok((nodes, map))
+    }
+
+    async fn read_dom_metrics(&self) -> (String, u64, u64) {
+        let mut ready_state = String::from("loading");
+        let mut dom_count = 0u64;
+        let mut text_len = 0u64;
+        if let Ok(cheap) = runtime::evaluate(
+            &self.client,
+            &self.session_id,
+            "document.readyState + '|' + document.getElementsByTagName('*').length + '|' + (document.body ? document.body.innerText.length : 0)",
+        )
+        .await
+        {
+            if let Some(Value::String(s)) = cheap.result.value.as_ref() {
+                let mut it = s.split('|');
+                ready_state = it.next().unwrap_or("loading").to_string();
+                dom_count = it.next().unwrap_or("0").parse().unwrap_or(0);
+                text_len = it.next().unwrap_or("0").parse().unwrap_or(0);
+            }
         }
-        // Re-read the title and URL now that the page has settled. The
-        // first read happens right after `navigate`, when the new document
-        // often has not been parsed yet - `document.title` is then empty
-        // and the header line was blank about one page in five.
-        self.refresh_title_url().await;
-        let rendered = render(&self.title, &self.url, &nodes);
-        self.action_map = map;
-        self.last_tree = rendered.clone();
-        tracing::debug!(
-            ms = t_open.elapsed().as_millis(),
-            nodes = nodes.len(),
-            "open complete"
-        );
-        Ok(rendered)
+        (ready_state, dom_count, text_len)
     }
 
     /// Current action map (`ID → BackendNodeId`).
@@ -1180,6 +1098,44 @@ pub struct DetachedSession {
     pub user_data_dir: PathBuf,
     /// Resource policy at launch time.
     pub resource_policy: ResourcePolicy,
+}
+
+fn choose_quiet_ms(
+    saw_change: bool,
+    raw_ax_nodes: usize,
+    dynamic_ms: u64,
+    small_tree_ms: u64,
+    static_ms: u64,
+) -> u64 {
+    if saw_change {
+        return dynamic_ms;
+    }
+    if raw_ax_nodes < 100 {
+        return small_tree_ms;
+    }
+    static_ms
+}
+
+struct SettleDecision<'a> {
+    same: bool,
+    ratio_ok: bool,
+    tree_unready: bool,
+    nodes: &'a [crate::tree::SemanticNode],
+    quiet_enough: bool,
+    page_complete: bool,
+    net_idle: bool,
+    first_fetch: bool,
+    saw_change: bool,
+}
+
+fn should_accept_settled_tree(decision: SettleDecision<'_>) -> bool {
+    decision.same
+        && decision.ratio_ok
+        && !decision.tree_unready
+        && !decision.nodes.is_empty()
+        && decision.quiet_enough
+        && (decision.page_complete || decision.net_idle)
+        && (!decision.first_fetch || !decision.saw_change)
 }
 
 /// Cheap content fingerprint of a compressed tree: roles, names and the
