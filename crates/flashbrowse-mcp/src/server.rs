@@ -17,6 +17,191 @@ use crate::protocol::{
 };
 use crate::tools;
 
+fn request_id(req: &JsonRpcRequest) -> Value {
+    req.id.clone().unwrap_or(Value::Null)
+}
+
+async fn write_error<W>(
+    writer: &mut W,
+    id: Value,
+    code: i64,
+    message: String,
+) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let resp = JsonRpcErrorResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        error: JsonRpcError::new(code, message),
+    };
+    write_frame(writer, &resp).await
+}
+
+async fn write_result<W>(writer: &mut W, id: Value, result: Value) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let resp = JsonRpcResult {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result,
+    };
+    write_frame(writer, &resp).await
+}
+
+fn parse_request(trimmed: &str) -> Result<JsonRpcRequest, JsonRpcErrorResponse> {
+    serde_json::from_str(trimmed).map_err(|_| JsonRpcErrorResponse {
+        jsonrpc: "2.0".to_string(),
+        id: Value::Null,
+        error: JsonRpcError::new(-32700, "Parse error".to_string()),
+    })
+}
+
+fn validate_version(req: &JsonRpcRequest) -> Result<(), String> {
+    if let Some(tag) = req.jsonrpc.as_deref() {
+        if tag != "2.0" {
+            return Err("Invalid Request: jsonrpc must be \"2.0\"".to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn handle_initialize<W>(req: &JsonRpcRequest, writer: &mut W) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if req.is_notification() {
+        return Ok(());
+    }
+    let client_version = req
+        .params
+        .as_ref()
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(|v| v.as_str());
+    let version = negotiate(client_version);
+    let result = serde_json::json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": "flashbrowse", "version": env!("CARGO_PKG_VERSION")}
+    });
+    write_result(writer, request_id(req), result).await
+}
+
+async fn handle_tools_list<W>(req: &JsonRpcRequest, writer: &mut W) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if req.is_notification() {
+        return Ok(());
+    }
+    let result = serde_json::json!({"tools": tools::tool_definitions()});
+    write_result(writer, request_id(req), result).await
+}
+
+async fn handle_tools_call<W>(
+    req: &JsonRpcRequest,
+    writer: &mut W,
+    handle: &tools::SessionHandle,
+    config: &SessionConfig,
+) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if req.is_notification() {
+        return Ok(());
+    }
+    let id = request_id(req);
+    let Some(params) = req.params.clone() else {
+        return write_error(writer, id, -32602, "tools/call missing params".to_string()).await;
+    };
+    let Some(name) = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return write_error(writer, id, -32602, "tools/call missing 'name'".to_string()).await;
+    };
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tools::call_tool(&name, &arguments, handle, config),
+    )
+    .await;
+    let result = match result {
+        Err(_) => return write_error(writer, id, -32603, "tools/call timed out".to_string()).await,
+        Ok(r) => r,
+    };
+    match result {
+        Ok(tr) => write_result(writer, id, serde_json::to_value(tr)?).await,
+        Err(McpError::InvalidParams(msg)) => write_error(writer, id, -32602, msg).await,
+        Err(e) => write_error(writer, id, -32603, e.to_string()).await,
+    }
+}
+
+async fn dispatch_request<W>(
+    req: JsonRpcRequest,
+    writer: &mut W,
+    handle: &tools::SessionHandle,
+    config: &SessionConfig,
+    initialized: &mut bool,
+) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if let Err(msg) = validate_version(&req) {
+        if !req.is_notification() {
+            write_error(writer, request_id(&req), -32600, msg).await?;
+        }
+        return Ok(());
+    }
+    let needs_init = matches!(req.method.as_str(), "tools/list" | "tools/call");
+    if needs_init && !*initialized {
+        write_error(
+            writer,
+            request_id(&req),
+            -32002,
+            "Server not initialized".to_string(),
+        )
+        .await?;
+        return Ok(());
+    }
+    match req.method.as_str() {
+        "initialize" => {
+            handle_initialize(&req, writer).await?;
+            if !req.is_notification() {
+                *initialized = true;
+            }
+        }
+        "notifications/initialized" => {
+            *initialized = true;
+        }
+        "ping" => {
+            if !req.is_notification() {
+                write_result(writer, request_id(&req), Value::Null).await?;
+            }
+        }
+        "tools/list" => handle_tools_list(&req, writer).await?,
+        "tools/call" => handle_tools_call(&req, writer, handle, config).await?,
+        "notifications/cancelled" => {}
+        other => {
+            if !req.is_notification() {
+                write_error(
+                    writer,
+                    request_id(&req),
+                    -32601,
+                    format!("Method not found: {other}"),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Generic serve loop over any `AsyncRead` stdin / `AsyncWrite` stdout.
 ///
 /// This shape lets integration tests drive the server over in-memory pipes
@@ -29,221 +214,34 @@ where
     let mut lines = BufReader::new(reader).lines();
     let mut writer = writer;
     let handle: tools::SessionHandle = Arc::new(Mutex::new(None));
-
-    // Track whether `initialize` was exchanged (best-effort lifecycle).
     let mut initialized = false;
-
-    // 1 MiB max line (M5): protects against a runaway client OOMing the server.
     const MAX_LINE: usize = 1024 * 1024;
+
     while let Some(line) = lines.next_line().await? {
-        // Cap before trim/parse (length check is pre-parse).
         if line.len() > MAX_LINE {
-            let resp = JsonRpcErrorResponse {
-                jsonrpc: "2.0".to_string(),
-                id: Value::Null,
-                error: JsonRpcError::new(-32700, "Parse error: line too large".to_string()),
-            };
-            write_frame(&mut writer, &resp).await?;
+            write_error(
+                &mut writer,
+                Value::Null,
+                -32700,
+                "Parse error: line too large".to_string(),
+            )
+            .await?;
             continue;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+        let req = match parse_request(trimmed) {
             Ok(r) => r,
-            Err(_) => {
-                // Parse error → error response with id null (per JSON-RPC §5.1).
-                let resp = JsonRpcErrorResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: Value::Null,
-                    error: JsonRpcError::new(-32700, "Parse error".to_string()),
-                };
+            Err(resp) => {
                 write_frame(&mut writer, &resp).await?;
                 continue;
             }
         };
-        // Strict JSON-RPC 2.0 tag (M5): reject non-2.0 frames.
-        if let Some(tag) = req.jsonrpc.as_deref() {
-            if tag != "2.0" {
-                if !req.is_notification() {
-                    let resp = JsonRpcErrorResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id.clone().unwrap_or(Value::Null),
-                        error: JsonRpcError::new(
-                            -32600,
-                            "Invalid Request: jsonrpc must be \"2.0\"".to_string(),
-                        ),
-                    };
-                    write_frame(&mut writer, &resp).await?;
-                }
-                continue;
-            }
-        }
-        // Lifecycle enforcement (M5): tools/* before initialize is an error.
-        if (req.method == "tools/list" || req.method == "tools/call") && !initialized {
-            let resp = JsonRpcErrorResponse {
-                jsonrpc: "2.0".to_string(),
-                id: req.id.clone().unwrap_or(Value::Null),
-                error: JsonRpcError::new(-32002, "Server not initialized".to_string()),
-            };
-            write_frame(&mut writer, &resp).await?;
-            continue;
-        }
-        // Per-request deadline (M4): browser ops inside tools/call are
-        // bounded by the session's 15s CDP timeouts + a 30s outer budget
-        // applied at dispatch below.
-
-        match req.method.as_str() {
-            "initialize" => {
-                let client_version = req
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("protocolVersion"))
-                    .and_then(|v| v.as_str());
-                let version = negotiate(client_version);
-                if !req.is_notification() {
-                    initialized = true;
-                    let result = serde_json::json!({
-                        "protocolVersion": version,
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "flashbrowse", "version": env!("CARGO_PKG_VERSION")}
-                    });
-                    let resp = JsonRpcResult {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id.clone().unwrap_or(Value::Null),
-                        result,
-                    };
-                    write_frame(&mut writer, &resp).await?;
-                }
-            }
-            "notifications/initialized" => {
-                // Notification: acknowledge silently, never respond.
-                initialized = true;
-            }
-            "ping" => {
-                if !req.is_notification() {
-                    let resp = JsonRpcResult {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id.clone().unwrap_or(Value::Null),
-                        result: Value::Null,
-                    };
-                    write_frame(&mut writer, &resp).await?;
-                }
-            }
-            "tools/list" => {
-                if req.is_notification() {
-                    continue;
-                }
-                let result = serde_json::json!({"tools": tools::tool_definitions()});
-                let resp = JsonRpcResult {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id.clone().unwrap_or(Value::Null),
-                    result,
-                };
-                write_frame(&mut writer, &resp).await?;
-            }
-            "tools/call" => {
-                if req.is_notification() {
-                    continue;
-                }
-                // NEVER let a malformed frame terminate the server: reply
-                // with a JSON-RPC error and keep serving.
-                let Some(params) = req.params.clone() else {
-                    let resp = JsonRpcErrorResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id.clone().unwrap_or(Value::Null),
-                        error: JsonRpcError::new(-32602, "tools/call missing params".to_string()),
-                    };
-                    write_frame(&mut writer, &resp).await?;
-                    continue;
-                };
-                let Some(name) = params
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                else {
-                    let resp = JsonRpcErrorResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id.clone().unwrap_or(Value::Null),
-                        error: JsonRpcError::new(-32602, "tools/call missing 'name'".to_string()),
-                    };
-                    write_frame(&mut writer, &resp).await?;
-                    continue;
-                };
-                let name = name.as_str();
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(serde_json::json!({}));
-                // Outer budget (M4/3.6): must exceed the worst inner
-                // latency (navigate 15s + load wait 15s + tree fetches),
-                // otherwise the browser navigates while the agent gets a
-                // tree for the previous page.
-                let result = tokio::time::timeout(
-                    std::time::Duration::from_secs(120),
-                    tools::call_tool(name, &arguments, &handle, &config),
-                )
-                .await;
-                let result = match result {
-                    Err(_) => {
-                        let resp = JsonRpcErrorResponse {
-                            jsonrpc: "2.0".to_string(),
-                            id: req.id.clone().unwrap_or(Value::Null),
-                            error: JsonRpcError::new(-32603, "tools/call timed out".to_string()),
-                        };
-                        write_frame(&mut writer, &resp).await?;
-                        continue;
-                    }
-                    Ok(r) => r,
-                };
-                let id = req.id.clone().unwrap_or(Value::Null);
-                match result {
-                    Ok(tr) => {
-                        let resp = JsonRpcResult {
-                            jsonrpc: "2.0".to_string(),
-                            id,
-                            result: serde_json::to_value(tr)?,
-                        };
-                        write_frame(&mut writer, &resp).await?;
-                    }
-                    Err(McpError::InvalidParams(msg)) => {
-                        let resp = JsonRpcErrorResponse {
-                            jsonrpc: "2.0".to_string(),
-                            id,
-                            error: JsonRpcError::new(-32602, msg),
-                        };
-                        write_frame(&mut writer, &resp).await?;
-                    }
-                    Err(e) => {
-                        let resp = JsonRpcErrorResponse {
-                            jsonrpc: "2.0".to_string(),
-                            id,
-                            error: JsonRpcError::new(-32603, e.to_string()),
-                        };
-                        write_frame(&mut writer, &resp).await?;
-                    }
-                }
-            }
-            "notifications/cancelled" => {
-                // Best-effort: browser ops are short; ignore.
-            }
-            other => {
-                if req.is_notification() {
-                    // Unknown notification: ignore silently.
-                    continue;
-                }
-                let resp = JsonRpcErrorResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id.clone().unwrap_or(Value::Null),
-                    error: JsonRpcError::new(-32601, format!("Method not found: {other}")),
-                };
-                write_frame(&mut writer, &resp).await?;
-            }
-        }
+        dispatch_request(req, &mut writer, &handle, &config, &mut initialized).await?;
     }
 
-    // Clean teardown: kill browser if it was launched.
     if let Some(session) = handle.lock().await.take() {
         session.shutdown().await;
     }
