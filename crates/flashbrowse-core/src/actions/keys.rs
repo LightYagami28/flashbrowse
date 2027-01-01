@@ -27,29 +27,43 @@ pub fn resolve(key: &str) -> Option<KeySpec> {
     single_char_key(k)
 }
 
+const NAMED_KEYS: &[(&str, &str, &str, i64)] = &[
+    ("Enter", "Enter", "Enter", 13),
+    ("Return", "Enter", "Enter", 13),
+    ("Tab", "Tab", "Tab", 9),
+    ("Escape", "Escape", "Escape", 27),
+    ("Esc", "Escape", "Escape", 27),
+    ("Backspace", "Backspace", "Backspace", 8),
+    ("Delete", "Delete", "Delete", 46),
+    ("Del", "Delete", "Delete", 46),
+    ("Space", " ", "Space", 32),
+    (" ", " ", "Space", 32),
+    ("ArrowUp", "ArrowUp", "ArrowUp", 38),
+    ("Up", "ArrowUp", "ArrowUp", 38),
+    ("ArrowDown", "ArrowDown", "ArrowDown", 40),
+    ("Down", "ArrowDown", "ArrowDown", 40),
+    ("ArrowLeft", "ArrowLeft", "ArrowLeft", 37),
+    ("Left", "ArrowLeft", "ArrowLeft", 37),
+    ("ArrowRight", "ArrowRight", "ArrowRight", 39),
+    ("Right", "ArrowRight", "ArrowRight", 39),
+    ("PageUp", "PageUp", "PageUp", 33),
+    ("PageDown", "PageDown", "PageDown", 34),
+    ("Home", "Home", "Home", 36),
+    ("End", "End", "End", 35),
+    ("Shift", "Shift", "ShiftLeft", 16),
+    ("Control", "Control", "ControlLeft", 17),
+    ("Ctrl", "Control", "ControlLeft", 17),
+    ("Alt", "Alt", "AltLeft", 18),
+    ("Meta", "Meta", "MetaLeft", 91),
+    ("Command", "Meta", "MetaLeft", 91),
+    ("Cmd", "Meta", "MetaLeft", 91),
+];
+
 fn named_key(k: &str) -> Option<KeySpec> {
-    let spec = match k {
-        "Enter" | "Return" => spec("Enter", "Enter", 13),
-        "Tab" => spec("Tab", "Tab", 9),
-        "Escape" | "Esc" => spec("Escape", "Escape", 27),
-        "Backspace" => spec("Backspace", "Backspace", 8),
-        "Delete" | "Del" => spec("Delete", "Delete", 46),
-        "Space" | " " => spec(" ", "Space", 32),
-        "ArrowUp" | "Up" => spec("ArrowUp", "ArrowUp", 38),
-        "ArrowDown" | "Down" => spec("ArrowDown", "ArrowDown", 40),
-        "ArrowLeft" | "Left" => spec("ArrowLeft", "ArrowLeft", 37),
-        "ArrowRight" | "Right" => spec("ArrowRight", "ArrowRight", 39),
-        "PageUp" => spec("PageUp", "PageUp", 33),
-        "PageDown" => spec("PageDown", "PageDown", 34),
-        "Home" => spec("Home", "Home", 36),
-        "End" => spec("End", "End", 35),
-        "Shift" => spec("Shift", "ShiftLeft", 16),
-        "Control" | "Ctrl" => spec("Control", "ControlLeft", 17),
-        "Alt" => spec("Alt", "AltLeft", 18),
-        "Meta" | "Command" | "Cmd" => spec("Meta", "MetaLeft", 91),
-        _ => return None,
-    };
-    Some(spec)
+    NAMED_KEYS
+        .iter()
+        .find(|(name, _, _, _)| *name == k)
+        .map(|(_, key, code, vk)| spec(key, code, *vk))
 }
 
 fn spec(key: &str, code: &str, vk: i64) -> KeySpec {
