@@ -710,6 +710,111 @@ fn push_content_node(
     });
 }
 
+fn should_skip_node<'a>(
+    node: &'a AXNode,
+    seen: &mut HashSet<&'a str>,
+    covered_by_row: &HashSet<&'a str>,
+) -> bool {
+    node.ignored
+        || !seen.insert(node.node_id.as_str())
+        || covered_by_row.contains(node.node_id.as_str())
+}
+
+fn resolve_name(node: &AXNode, role: &str, idx: &CompressIndexes<'_>) -> String {
+    let mut name = ax_name(node);
+    if name.is_empty() && derives_name_from_children(role) {
+        name = derive_name(node.node_id.as_str(), &idx.children_of, &idx.index);
+    }
+    name
+}
+
+fn emit_row_node<'a>(
+    out: &mut Vec<SemanticNode>,
+    node: &'a AXNode,
+    row_texts: &HashMap<&'a str, String>,
+) {
+    if let Some(text) = row_texts.get(node.node_id.as_str()) {
+        out.push(SemanticNode {
+            action_id: None,
+            level: None,
+            role: "row".to_string(),
+            name: text.clone(),
+            extras: Vec::new(),
+            node_id: node.node_id.clone(),
+        });
+    }
+}
+
+fn is_skippable_container(role: &str, node: &AXNode) -> bool {
+    ((role == "table" || role == "rowgroup") && !node.child_ids.is_empty()) || role == "listmarker"
+}
+
+fn should_keep_empty(role: &str, name: &str, is_actionable: bool, is_structural: bool, is_content: bool) -> bool {
+    if is_actionable || !name.is_empty() {
+        return true;
+    }
+    if is_structural {
+        return false;
+    }
+    is_content && role == "heading"
+}
+
+fn emit_semantic_node<'a>(
+    out: &mut Vec<SemanticNode>,
+    map: &mut ActionMap,
+    id_of_node: &HashMap<&'a str, u32>,
+    node: &'a AXNode,
+    role: &str,
+    name: String,
+) {
+    let is_actionable_role = ACTIONABLE_ROLES.contains(&role);
+    let is_structural = STRUCTURAL_ROLES.contains(&role);
+    let is_content = CONTENT_ROLES.contains(&role);
+    if !should_keep_empty(role, &name, is_actionable_role, is_structural, is_content) {
+        return;
+    }
+    let extras = ax_extras(node, role);
+    if is_actionable_role
+        && push_actionable_node(out, map, id_of_node, node, role, name.clone(), extras.clone())
+    {
+        return;
+    }
+    if is_actionable_role && id_of_node.contains_key(node.node_id.as_str()) {
+        return;
+    }
+    push_content_node(out, node, role, name, extras, is_structural);
+}
+
+fn emit_compressed_node<'a>(
+    out: &mut Vec<SemanticNode>,
+    map: &mut ActionMap,
+    id_of_node: &HashMap<&'a str, u32>,
+    idx: &CompressIndexes<'a>,
+    row_texts: &HashMap<&'a str, String>,
+    node: &'a AXNode,
+) {
+    let role = idx
+        .role_of
+        .get(node.node_id.as_str())
+        .map(String::as_str)
+        .unwrap_or("");
+    let name = resolve_name(node, role, idx);
+    if should_drop_before_emit(role, &name, node, idx) {
+        return;
+    }
+    if role == "row" {
+        emit_row_node(out, node, row_texts);
+        return;
+    }
+    if is_skippable_container(role, node) || emit_structural_container(role, node, out) {
+        return;
+    }
+    if role == "statictext" && has_meaningful_child(node, &idx.role_of) {
+        return;
+    }
+    emit_semantic_node(out, map, id_of_node, node, role, name);
+}
+
 pub fn compress(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap) {
     let mut out: Vec<SemanticNode> = Vec::with_capacity(nodes.len() / 2);
     let mut seen: HashSet<&str> = HashSet::with_capacity(nodes.len());
@@ -719,76 +824,10 @@ pub fn compress(nodes: &[AXNode]) -> (Vec<SemanticNode>, ActionMap) {
     let (row_texts, covered_by_row) = build_row_coverage(&ordered, &idx, &id_of_node);
 
     for node in &ordered {
-        if node.ignored
-            || !seen.insert(node.node_id.as_str())
-            || covered_by_row.contains(node.node_id.as_str())
-        {
+        if should_skip_node(node, &mut seen, &covered_by_row) {
             continue;
         }
-        let role = idx
-            .role_of
-            .get(node.node_id.as_str())
-            .map(String::as_str)
-            .unwrap_or("");
-        let mut name = ax_name(node);
-        if name.is_empty() && derives_name_from_children(role) {
-            name = derive_name(node.node_id.as_str(), &idx.children_of, &idx.index);
-        }
-        if should_drop_before_emit(role, &name, node, &idx) {
-            continue;
-        }
-        if role == "row" {
-            if let Some(text) = row_texts.get(node.node_id.as_str()) {
-                out.push(SemanticNode {
-                    action_id: None,
-                    level: None,
-                    role: "row".to_string(),
-                    name: text.clone(),
-                    extras: Vec::new(),
-                    node_id: node.node_id.clone(),
-                });
-            }
-            continue;
-        }
-        if (role == "table" || role == "rowgroup") && !node.child_ids.is_empty() {
-            continue;
-        }
-        if role == "listmarker" {
-            continue;
-        }
-        if emit_structural_container(role, node, &mut out) {
-            continue;
-        }
-        if role == "statictext" && has_meaningful_child(node, &idx.role_of) {
-            continue;
-        }
-        let is_actionable_role = ACTIONABLE_ROLES.contains(&role);
-        let is_structural = STRUCTURAL_ROLES.contains(&role);
-        let is_content = CONTENT_ROLES.contains(&role);
-        if (is_structural && name.is_empty())
-            || (is_content && name.is_empty() && role != "heading")
-            || (!is_actionable_role && name.is_empty() && !is_content && !is_structural)
-        {
-            continue;
-        }
-        let extras = ax_extras(node, role);
-        if is_actionable_role
-            && push_actionable_node(
-                &mut out,
-                &mut map,
-                &id_of_node,
-                node,
-                role,
-                name.clone(),
-                extras.clone(),
-            )
-        {
-            continue;
-        }
-        if is_actionable_role && id_of_node.contains_key(node.node_id.as_str()) {
-            continue;
-        }
-        push_content_node(&mut out, node, role, name, extras, is_structural);
+        emit_compressed_node(&mut out, &mut map, &id_of_node, &idx, &row_texts, node);
     }
 
     (out, map)
