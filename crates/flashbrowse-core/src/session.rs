@@ -299,23 +299,58 @@ impl BrowserSession {
     ) -> Result<Self, CoreError> {
         config.validate_engine()?;
         let client = Arc::new(CdpClient::connect(&ws_url).await?);
-        let tid = match target_id {
-            Some(t) => t,
-            None => {
-                target::create_target(&client, "about:blank")
-                    .await?
-                    .target_id
-            }
-        };
+        let tid = Self::resolve_target_id(&client, target_id).await?;
         let s = target::attach_to_target(&client, &tid).await?;
         let session_id = s.session_id.clone();
 
-        // Domains (parallel - 1 round-trip instead of 3).
+        Self::enable_and_configure_session(&client, &session_id, config.resource_policy).await?;
+
+        let net = NetActivity::new();
+        net.attach(&client.events());
+        let driver: Box<dyn BrowserDriver> =
+            Box::new(CdpDriver::new(client.clone(), session_id.clone()));
+        let mut sess = Self {
+            action_map: ActionMap::new(),
+            browser_ws_url: ws_url,
+            chrome: None,
+            client,
+            driver,
+            last_tree: String::new(),
+            net,
+            resource_policy: config.resource_policy,
+            session_id,
+            target_id: tid,
+            title: String::new(),
+            url: String::new(),
+        };
+        // Seed title/url + action_map so `act` never uses a blank map.
+        // Propagate failures (H6): a blank map must not masquerade as
+        // "ActionNotFound" later.
+        sess.refresh_title_url().await;
+        sess.rebuild_tree().await?;
+        Ok(sess)
+    }
+
+    async fn resolve_target_id(
+        client: &CdpClient,
+        target_id: Option<String>,
+    ) -> Result<String, CoreError> {
+        match target_id {
+            Some(t) => Ok(t),
+            None => Ok(target::create_target(client, "about:blank").await?.target_id),
+        }
+    }
+
+    async fn enable_and_configure_session(
+        client: &CdpClient,
+        session_id: &str,
+        resource_policy: ResourcePolicy,
+    ) -> Result<(), CoreError> {
         let (p_r, n_r, a_r) = tokio::join!(
-            page::enable(&client, &session_id),
-            network::enable(&client, &session_id),
+            page::enable(client, session_id),
+            network::enable(client, session_id),
             client.send(
-                Some(&session_id),
+                Some(session_id),
                 "Accessibility.enable",
                 serde_json::json!({})
             )
@@ -324,42 +359,13 @@ impl BrowserSession {
         n_r?;
         let _: Value = a_r.unwrap_or(serde_json::json!({}));
 
-        // Per-session settings: always re-apply (parallel).
         let (s_r, b_r) = tokio::join!(
-            page::add_script_on_new_document(&client, &session_id, STEALTH_SCRIPT),
-            network::set_blocked_urls(
-                &client,
-                &session_id,
-                blocked_patterns(config.resource_policy),
-            )
+            page::add_script_on_new_document(client, session_id, STEALTH_SCRIPT),
+            network::set_blocked_urls(client, session_id, blocked_patterns(resource_policy))
         );
         s_r?;
         b_r?;
-
-        let net = NetActivity::new();
-        net.attach(&client.events());
-        let driver: Box<dyn BrowserDriver> =
-            Box::new(CdpDriver::new(client.clone(), session_id.clone()));
-        let mut sess = Self {
-            chrome: None,
-            browser_ws_url: ws_url,
-            client,
-            session_id,
-            target_id: tid,
-            resource_policy: config.resource_policy,
-            driver,
-            net,
-            action_map: ActionMap::new(),
-            title: String::new(),
-            url: String::new(),
-            last_tree: String::new(),
-        };
-        // Seed title/url + action_map so `act` never uses a blank map.
-        // Propagate failures (H6): a blank map must not masquerade as
-        // "ActionNotFound" later.
-        sess.refresh_title_url().await;
-        sess.rebuild_tree().await?;
-        Ok(sess)
+        Ok(())
     }
 
     /// Browser-level WebSocket URL (for session files).
@@ -450,95 +456,91 @@ impl BrowserSession {
     async fn settle_open_tree(
         &mut self,
     ) -> Result<(Vec<crate::tree::SemanticNode>, ActionMap), CoreError> {
-        let mut raw_ax_nodes = 0usize;
-        let mut nodes: Vec<crate::tree::SemanticNode> = Vec::new();
-        let mut map = ActionMap::new();
-        let mut fingerprint = 0u64;
         const QUIET_MS_STATIC: u64 = 250;
         const QUIET_MS_DYNAMIC: u64 = 600;
         const QUIET_MS_SMALL_TREE: u64 = 1200;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(15000);
-        let mut last_change = tokio::time::Instant::now();
-        let mut prev_dom = (0u64, 0u64);
-        let mut saw_change = false;
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                tracing::debug!(
-                    raw_ax_nodes,
-                    semantic = nodes.len(),
-                    "settle deadline reached - using latest tree"
-                );
-                break;
-            }
+        let mut state = SettleState::new();
+        while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let (ready_state, dom_count, text_len) = self.read_dom_metrics().await;
-            let parsed = !ready_state.eq_ignore_ascii_case("loading");
-            if !parsed {
-                last_change = tokio::time::Instant::now();
+            if ready_state.eq_ignore_ascii_case("loading") {
+                state.note_loading();
                 continue;
             }
             let cheap_now = (dom_count, text_len);
-            if prev_dom == (0, 0) {
-                prev_dom = cheap_now;
-            } else if cheap_now != prev_dom {
-                prev_dom = cheap_now;
-                last_change = tokio::time::Instant::now();
-                saw_change = true;
+            if state.note_dom(cheap_now) {
                 continue;
             }
-            let quiet_ms = choose_quiet_ms(
-                saw_change,
-                raw_ax_nodes,
-                QUIET_MS_DYNAMIC,
-                QUIET_MS_SMALL_TREE,
-                QUIET_MS_STATIC,
-            );
-            let quiet_enough = last_change.elapsed() >= Duration::from_millis(quiet_ms);
-            let tree_unready = raw_ax_nodes == 0 || (raw_ax_nodes < 20 && dom_count >= 20);
+            let quiet_enough = state.is_quiet(QUIET_MS_DYNAMIC, QUIET_MS_SMALL_TREE, QUIET_MS_STATIC);
+            let tree_unready = state.raw_ax_nodes == 0 || (state.raw_ax_nodes < 20 && dom_count >= 20);
             if !quiet_enough && !tree_unready {
                 continue;
             }
-            let fresh = self.driver.get_full_ax_tree().await?;
-            let raw_ax_nodes_before = raw_ax_nodes;
-            raw_ax_nodes = fresh.len();
-            let (n2, m2) = compress(&fresh);
-            let fp2 = tree_fingerprint(&n2, &m2);
-            let ratio_ok = dom_count < 100 || (raw_ax_nodes as u64) * 4 >= dom_count;
-            let same = raw_ax_nodes_before == raw_ax_nodes && fp2 == fingerprint;
-            nodes = n2;
-            map = m2;
-            fingerprint = fp2;
-            let net_idle = self.net.idle(250);
-            tracing::debug!(
-                dom_count,
-                text_len,
-                raw_ax_nodes,
-                semantic = nodes.len(),
-                same,
-                quiet_enough,
-                net_idle,
-                "settle poll"
-            );
-            let page_complete = ready_state.eq_ignore_ascii_case("complete");
-            let first_fetch = raw_ax_nodes_before == 0;
-            if should_accept_settled_tree(SettleDecision {
-                same,
-                ratio_ok,
-                tree_unready,
-                nodes: &nodes,
-                quiet_enough,
-                page_complete,
-                net_idle,
-                first_fetch,
-                saw_change,
-            }) {
+            let accepted = self
+                .observe_settle_snapshot(&mut state, dom_count, text_len, &ready_state, quiet_enough, tree_unready)
+                .await?;
+            if accepted {
                 break;
             }
-            if !same {
-                last_change = tokio::time::Instant::now();
-            }
         }
-        Ok((nodes, map))
+        if tokio::time::Instant::now() >= deadline {
+            tracing::debug!(
+                raw_ax_nodes = state.raw_ax_nodes,
+                semantic = state.nodes.len(),
+                "settle deadline reached - using latest tree"
+            );
+        }
+        Ok((state.nodes, state.map))
+    }
+
+    async fn observe_settle_snapshot(
+        &mut self,
+        state: &mut SettleState,
+        dom_count: u64,
+        text_len: u64,
+        ready_state: &str,
+        quiet_enough: bool,
+        tree_unready: bool,
+    ) -> Result<bool, CoreError> {
+        let fresh = self.driver.get_full_ax_tree().await?;
+        let raw_ax_nodes_before = state.raw_ax_nodes;
+        state.raw_ax_nodes = fresh.len();
+        let (n2, m2) = compress(&fresh);
+        let fp2 = tree_fingerprint(&n2, &m2);
+        let same = raw_ax_nodes_before == state.raw_ax_nodes && fp2 == state.fingerprint;
+        let ratio_ok = dom_count < 100 || (state.raw_ax_nodes as u64) * 4 >= dom_count;
+        let net_idle = self.net.idle(250);
+        let page_complete = ready_state.eq_ignore_ascii_case("complete");
+        let first_fetch = raw_ax_nodes_before == 0;
+        tracing::debug!(
+            dom_count,
+            text_len,
+            raw_ax_nodes = state.raw_ax_nodes,
+            semantic = n2.len(),
+            same,
+            quiet_enough,
+            net_idle,
+            "settle poll"
+        );
+        let accepted = should_accept_settled_tree(SettleDecision {
+            first_fetch,
+            net_idle,
+            nodes: &n2,
+            page_complete,
+            quiet_enough,
+            ratio_ok,
+            same,
+            saw_change: state.saw_change,
+            tree_unready,
+        });
+        state.nodes = n2;
+        state.map = m2;
+        state.fingerprint = fp2;
+        if !accepted && !same {
+            state.note_loading();
+        }
+        Ok(accepted)
     }
 
     async fn read_dom_metrics(&self) -> (String, u64, u64) {
@@ -1098,6 +1100,63 @@ pub struct DetachedSession {
     pub user_data_dir: PathBuf,
     /// Resource policy at launch time.
     pub resource_policy: ResourcePolicy,
+}
+
+struct SettleState {
+    fingerprint: u64,
+    last_change: tokio::time::Instant,
+    map: ActionMap,
+    nodes: Vec<crate::tree::SemanticNode>,
+    prev_dom: (u64, u64),
+    raw_ax_nodes: usize,
+    saw_change: bool,
+}
+
+impl SettleState {
+    fn new() -> Self {
+        Self {
+            fingerprint: 0,
+            last_change: tokio::time::Instant::now(),
+            map: ActionMap::new(),
+            nodes: Vec::new(),
+            prev_dom: (0, 0),
+            raw_ax_nodes: 0,
+            saw_change: false,
+        }
+    }
+
+    fn is_quiet(&self, dynamic: u64, small_tree: u64, static_ms: u64) -> bool {
+        let quiet_ms = choose_quiet_ms(
+            self.saw_change,
+            self.raw_ax_nodes,
+            dynamic,
+            small_tree,
+            static_ms,
+        );
+        self.last_change.elapsed() >= Duration::from_millis(quiet_ms)
+    }
+
+    fn note_change(&mut self) {
+        self.last_change = tokio::time::Instant::now();
+        self.saw_change = true;
+    }
+
+    fn note_dom(&mut self, cheap_now: (u64, u64)) -> bool {
+        if self.prev_dom == (0, 0) {
+            self.prev_dom = cheap_now;
+            return false;
+        }
+        if cheap_now != self.prev_dom {
+            self.prev_dom = cheap_now;
+            self.note_change();
+            return true;
+        }
+        false
+    }
+
+    fn note_loading(&mut self) {
+        self.last_change = tokio::time::Instant::now();
+    }
 }
 
 fn choose_quiet_ms(
