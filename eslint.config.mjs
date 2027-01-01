@@ -6,7 +6,6 @@
  * future browser-side module would not inherit them by accident.
  */
 import globals from "globals";
-import importPlugin from "eslint-plugin-import";
 import js from "@eslint/js";
 
 const config = [
@@ -23,14 +22,10 @@ const config = [
       },
       sourceType: "module",
     },
-    plugins: {
-      import: importPlugin,
-    },
     rules: {
       "capitalized-comments": "error",
       complexity: "error",
       "id-length": ["error", { exceptions: ["n", "t"] }],
-      "import/order": "error",
       "max-lines-per-function": "error",
       "no-case-declarations": "error",
       "no-console": "error",

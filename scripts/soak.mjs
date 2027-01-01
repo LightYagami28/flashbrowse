@@ -114,41 +114,38 @@ function parseArgs(argv) {
 
 function parseFlag(args, argv, index) {
   const flag = argv[index];
-  const valueHandlers = {
-    "--bin": (value) => {
+  const value = argv[index + 1];
+  switch (flag) {
+    case "--bin":
       args.bin = value;
-    },
-    "--check-report": (value) => {
+      return index + FLAG_VALUE_STEP;
+    case "--check-report":
       args.checkReport = value;
-    },
-    "--interval": (value) => {
+      return index + FLAG_VALUE_STEP;
+    case "--interval":
       args.interval = Number(value);
-    },
-    "--minutes": (value) => {
+      return index + FLAG_VALUE_STEP;
+    case "--minutes":
       args.minutes = Number(value);
-    },
-    "--out": (value) => {
+      return index + FLAG_VALUE_STEP;
+    case "--out":
       args.out = value;
-    },
-    "--screenshot": (value) => {
+      return index + FLAG_VALUE_STEP;
+    case "--screenshot":
       args.screenshotEvery = Number(value);
-    },
-    "--url": (value) => {
+      return index + FLAG_VALUE_STEP;
+    case "--url":
       args.urls.push(value);
-    },
-  };
-  const handler = valueHandlers[flag];
-  if (handler) {
-    handler(argv[index + 1]);
-    return index + FLAG_VALUE_STEP;
+      return index + FLAG_VALUE_STEP;
+    case "--help":
+      printHelp();
+      process.exit(EXIT_OK);
+      return index;
+    default:
+      logError(`unknown flag: ${flag}`);
+      process.exit(EXIT_USAGE);
+      return index;
   }
-  if (flag === "--help") {
-    printHelp();
-    process.exit(EXIT_OK);
-  }
-  logError(`unknown flag: ${flag}`);
-  process.exit(EXIT_USAGE);
-  return index;
 }
 
 function printHelp() {
@@ -348,9 +345,11 @@ function execPowerShell(command) {
 function rssKb(pid) {
   try {
     if (process.platform === "win32") {
-      const out = execPowerShell(
-        `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [math]::Round($p.WorkingSet64 / 1KB) }`
-      );
+      const command =
+        "$p = Get-Process -Id " +
+        String(pid) +
+        " -ErrorAction SilentlyContinue; if ($p) { [math]::Round($p.WorkingSet64 / 1KB) }";
+      const out = execPowerShell(command);
       return Number(out) || 0;
     }
     const status = readFileSync(`/proc/${pid}/status`, "utf8");

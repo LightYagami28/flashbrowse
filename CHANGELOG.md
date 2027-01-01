@@ -24,7 +24,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [1.0.2] - 2026-11-22
 
-### Added
+### Added (URL normalization)
 
 - `open`, `dump`, `bench` and MCP `browser_open` accept a scheme-less URL.
   `flashbrowse open example.com` now works like an address bar: `https://` is
@@ -136,7 +136,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 - `listmarker` bullet glyphs are dropped (decoration, not content).
 - Unnamed links no longer occupy action IDs in the action map when dropped.
 
-### Fixed
+### Fixed (platform and CI)
 
 - `doctor` memory and orphan-browser checks on macOS and Windows.
 - Metrics `record_op` for `setup`, `close`, `bench`, and failed `act` paths.
@@ -174,7 +174,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
   LZMA, Zstd, bzip2 and ppmd decoders were never exercised. `cargo audit` is
   clean.
 
-### Changed
+### Changed (license)
 
 - License is **Apache-2.0** (the same license as Playwright and Puppeteer).
   `LICENSE` added; `Cargo.toml` and the README updated.
