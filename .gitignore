@@ -4,3 +4,5 @@ chrome-profile/
 *.log
 .impeccable/
 node_modules/
+codacy-out.json
+/json

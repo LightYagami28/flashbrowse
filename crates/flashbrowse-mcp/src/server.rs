@@ -142,6 +142,65 @@ where
     }
 }
 
+async fn reject_uninitialized<W>(req: &JsonRpcRequest, writer: &mut W) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    write_error(
+        writer,
+        request_id(req),
+        -32002,
+        "Server not initialized".to_string(),
+    )
+    .await
+}
+
+async fn dispatch_method<W>(
+    req: &JsonRpcRequest,
+    writer: &mut W,
+    handle: &tools::SessionHandle,
+    config: &SessionConfig,
+    initialized: &mut bool,
+) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match req.method.as_str() {
+        "initialize" => {
+            handle_initialize(req, writer).await?;
+            if !req.is_notification() {
+                *initialized = true;
+            }
+            Ok(())
+        }
+        "notifications/initialized" => {
+            *initialized = true;
+            Ok(())
+        }
+        "ping" => {
+            if req.is_notification() {
+                return Ok(());
+            }
+            write_result(writer, request_id(req), Value::Null).await
+        }
+        "tools/list" => handle_tools_list(req, writer).await,
+        "tools/call" => handle_tools_call(req, writer, handle, config).await,
+        "notifications/cancelled" => Ok(()),
+        other => {
+            if req.is_notification() {
+                return Ok(());
+            }
+            write_error(
+                writer,
+                request_id(req),
+                -32601,
+                format!("Method not found: {other}"),
+            )
+            .await
+        }
+    }
+}
+
 async fn dispatch_request<W>(
     req: JsonRpcRequest,
     writer: &mut W,
@@ -160,46 +219,40 @@ where
     }
     let needs_init = matches!(req.method.as_str(), "tools/list" | "tools/call");
     if needs_init && !*initialized {
-        write_error(
+        return reject_uninitialized(&req, writer).await;
+    }
+    dispatch_method(&req, writer, handle, config, initialized).await
+}
+
+async fn handle_line<W>(
+    line: &str,
+    writer: &mut W,
+    handle: &tools::SessionHandle,
+    config: &SessionConfig,
+    initialized: &mut bool,
+) -> Result<(), McpError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    const MAX_LINE: usize = 1024 * 1024;
+    if line.len() > MAX_LINE {
+        return write_error(
             writer,
-            request_id(&req),
-            -32002,
-            "Server not initialized".to_string(),
+            Value::Null,
+            -32700,
+            "Parse error: line too large".to_string(),
         )
-        .await?;
+        .await;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
         return Ok(());
     }
-    match req.method.as_str() {
-        "initialize" => {
-            handle_initialize(&req, writer).await?;
-            if !req.is_notification() {
-                *initialized = true;
-            }
-        }
-        "notifications/initialized" => {
-            *initialized = true;
-        }
-        "ping" => {
-            if !req.is_notification() {
-                write_result(writer, request_id(&req), Value::Null).await?;
-            }
-        }
-        "tools/list" => handle_tools_list(&req, writer).await?,
-        "tools/call" => handle_tools_call(&req, writer, handle, config).await?,
-        "notifications/cancelled" => {}
-        other => {
-            if !req.is_notification() {
-                write_error(
-                    writer,
-                    request_id(&req),
-                    -32601,
-                    format!("Method not found: {other}"),
-                )
-                .await?;
-            }
-        }
-    }
-    Ok(())
+    let req = match parse_request(trimmed) {
+        Ok(r) => r,
+        Err(resp) => return write_frame(writer, &resp).await,
+    };
+    dispatch_request(req, writer, handle, config, initialized).await
 }
 
 /// Generic serve loop over any `AsyncRead` stdin / `AsyncWrite` stdout.
@@ -215,31 +268,9 @@ where
     let mut writer = writer;
     let handle: tools::SessionHandle = Arc::new(Mutex::new(None));
     let mut initialized = false;
-    const MAX_LINE: usize = 1024 * 1024;
 
     while let Some(line) = lines.next_line().await? {
-        if line.len() > MAX_LINE {
-            write_error(
-                &mut writer,
-                Value::Null,
-                -32700,
-                "Parse error: line too large".to_string(),
-            )
-            .await?;
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req = match parse_request(trimmed) {
-            Ok(r) => r,
-            Err(resp) => {
-                write_frame(&mut writer, &resp).await?;
-                continue;
-            }
-        };
-        dispatch_request(req, &mut writer, &handle, &config, &mut initialized).await?;
+        handle_line(&line, &mut writer, &handle, &config, &mut initialized).await?;
     }
 
     if let Some(session) = handle.lock().await.take() {
