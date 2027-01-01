@@ -337,7 +337,9 @@ impl BrowserSession {
     ) -> Result<String, CoreError> {
         match target_id {
             Some(t) => Ok(t),
-            None => Ok(target::create_target(client, "about:blank").await?.target_id),
+            None => Ok(target::create_target(client, "about:blank")
+                .await?
+                .target_id),
         }
     }
 
@@ -472,13 +474,22 @@ impl BrowserSession {
             if state.note_dom(cheap_now) {
                 continue;
             }
-            let quiet_enough = state.is_quiet(QUIET_MS_DYNAMIC, QUIET_MS_SMALL_TREE, QUIET_MS_STATIC);
-            let tree_unready = state.raw_ax_nodes == 0 || (state.raw_ax_nodes < 20 && dom_count >= 20);
+            let quiet_enough =
+                state.is_quiet(QUIET_MS_DYNAMIC, QUIET_MS_SMALL_TREE, QUIET_MS_STATIC);
+            let tree_unready =
+                state.raw_ax_nodes == 0 || (state.raw_ax_nodes < 20 && dom_count >= 20);
             if !quiet_enough && !tree_unready {
                 continue;
             }
             let accepted = self
-                .observe_settle_snapshot(&mut state, dom_count, text_len, &ready_state, quiet_enough, tree_unready)
+                .observe_settle_snapshot(
+                    &mut state,
+                    dom_count,
+                    text_len,
+                    &ready_state,
+                    quiet_enough,
+                    tree_unready,
+                )
                 .await?;
             if accepted {
                 break;

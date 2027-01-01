@@ -749,7 +749,13 @@ fn is_skippable_container(role: &str, node: &AXNode) -> bool {
     ((role == "table" || role == "rowgroup") && !node.child_ids.is_empty()) || role == "listmarker"
 }
 
-fn should_keep_empty(role: &str, name: &str, is_actionable: bool, is_structural: bool, is_content: bool) -> bool {
+fn should_keep_empty(
+    role: &str,
+    name: &str,
+    is_actionable: bool,
+    is_structural: bool,
+    is_content: bool,
+) -> bool {
     if is_actionable || !name.is_empty() {
         return true;
     }
@@ -775,7 +781,15 @@ fn emit_semantic_node<'a>(
     }
     let extras = ax_extras(node, role);
     if is_actionable_role
-        && push_actionable_node(out, map, id_of_node, node, role, name.clone(), extras.clone())
+        && push_actionable_node(
+            out,
+            map,
+            id_of_node,
+            node,
+            role,
+            name.clone(),
+            extras.clone(),
+        )
     {
         return;
     }
